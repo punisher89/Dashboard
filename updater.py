@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# Host-only updater. Never executes scripts from release archives.
+import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
+R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
+def atomic(p,b):
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o600)
+ with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
+ os.replace(tmp,p)
+def status(msg):atomic(R/'update51.status',json.dumps({'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
+def contents(p):
+ with zipfile.ZipFile(p) as z:
+  result={}
+  for n in NAMES:
+   matches=[i for i in z.infolist() if i.filename==n]
+   if len(matches)!=1 or matches[0].file_size>2_000_000 or stat.S_ISLNK(matches[0].external_attr>>16):raise ValueError('Invalid release member')
+   result[n]=z.read(matches[0])
+  compile(result['dashboard.py'],'dashboard.py','exec')
+  if b'<html' not in result['index.html'].lower():raise ValueError('Invalid HTML')
+  return result
+def snapshot(p):
+ with zipfile.ZipFile(p,'w',zipfile.ZIP_DEFLATED) as z:
+  for n in NAMES:z.writestr(n,(R/n).read_bytes())
+def deploy(files):
+ for n,b in files.items():
+  p=R/n
+  if not p.is_file() or p.is_symlink():raise ValueError('Invalid target')
+  # Preserve inode for existing Docker file bind mounts.
+  with p.open('r+b') as f:f.seek(0);f.write(b);f.truncate();f.flush();os.fsync(f.fileno())
+ subprocess.run(['docker','restart',C],check=True,timeout=60,stdout=subprocess.DEVNULL)
+ token=(R/'admin.token').read_text().strip(); auth='Basic '+base64.b64encode(('admin:'+token).encode()).decode()
+ op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+ for _ in range(20):
+  try:
+   for path in ('/','/api/status'):
+    with op.open(urllib.request.Request('http://192.168.1.94:9001'+path,headers={'Authorization':auth}),timeout=3) as r:
+     body=r.read(2000000)
+     if path=='/api/status':assert isinstance(json.loads(body),dict)
+     else:assert hashlib.sha256(body).digest()==hashlib.sha256(files['index.html']).digest()
+   return
+  except Exception:time.sleep(2)
+ raise RuntimeError('Health check failed')
+def github(force=False,download=False):
+ from github_updates import check
+ cfgpath=S/'github.json'
+ if not cfgpath.exists():return
+ cfg=json.loads(cfgpath.read_text()); last=S/'github-status.json'
+ old=json.loads(last.read_text()) if last.exists() else {}
+ if not force and time.time()-old.get('checked',0)<max(900,int(cfg.get('interval',3600))):return
+ try:
+  current=(S/'version').read_text().strip() if (S/'version').exists() else '5.2'
+  result,data=check(cfg,current,download or cfg.get('auto_download',False))
+  if data is not None:
+   atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');atomic(S/'stage-version',result['latest'].encode())
+  result['message']='GitHub check complete'
+ except Exception as ex:result={'checked':time.time(),'message':'GitHub: '+type(ex).__name__}
+ atomic(last,json.dumps(result).encode());atomic(R/'github52.status',json.dumps(result).encode());status(result['message'])
+def main():
+ S.mkdir(mode=0o700,parents=True,exist_ok=True)
+ with (S/'lock').open('a') as lock:
+  fcntl.flock(lock,fcntl.LOCK_EX)
+  if len(sys.argv)>1 and sys.argv[1]=='stage':
+   p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
+   if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
+   atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
+  q=R/'update51.request'
+  if not q.exists():github();return
+  try:
+   if q.is_symlink() or q.stat().st_size>1024:raise ValueError('Invalid request')
+   d=json.loads(q.read_text())
+  finally:q.unlink()
+  if not 0<=time.time()-d['t']<180:return
+  action=d['action']
+  if action in ('github_check','github_download'):github(True,action=='github_download');return
+  source=S/('stage.zip' if action=='install' else 'previous.zip')
+  if action not in ('install','rollback'):return
+  files=contents(source); snapshot(S/'transaction.zip');status('Installing; dashboard will restart')
+  try:deploy(files)
+  except Exception:
+   try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored')
+   except Exception:status('Rollback health check failed; manual recovery required')
+   return
+  os.replace(S/'transaction.zip',S/'previous.zip')
+  if action=='install':
+   source.unlink()
+   if (S/'stage-version').exists():
+    atomic(S/'previous-version',((S/'version').read_text() if (S/'version').exists() else '5.2').encode());os.replace(S/'stage-version',S/'version')
+  elif (S/'previous-version').exists():
+   v=(S/'version').read_bytes() if (S/'version').exists() else b'5.2';atomic(S/'version',(S/'previous-version').read_bytes());atomic(S/'previous-version',v)
+  status('Update successful' if action=='install' else 'Rollback successful')
+if __name__=='__main__':main()

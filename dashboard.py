@@ -1,0 +1,453 @@
+import ssl,logging
+import re,uuid,shutil,socket,os,json,time,subprocess,threading,ipaddress,hmac,sqlite3
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+from concurrent.futures import ThreadPoolExecutor
+ROOT=Path(os.getenv('DASHBOARD_DATA','/data')); DB=ROOT/'history.sqlite'; CONF=ROOT/'vless.conf'; TOKEN=ROOT/'admin.token'
+try: INTERVAL=max(30,min(600,int(os.getenv('CHECK_INTERVAL','60'))))
+except ValueError: INTERVAL=60
+HOST=os.getenv('PROXY_HOST','192.168.1.94'); lock=threading.Lock(); wake=threading.Event(); state={}
+def db(): return sqlite3.connect(DB,timeout=10)
+def curl(port,scheme,url):
+    args=['curl','-q','-fsS','--max-time','12','--noproxy','','--proxy',f'{scheme}://{HOST}:{port}']
+    if os.getenv('PROXY_USER'): args+=['--proxy-user',os.environ['PROXY_USER']+':'+os.getenv('PROXY_PASS','')]
+    return subprocess.check_output(args+[url],stderr=subprocess.DEVNULL,text=True,timeout=14)
+def check(port,scheme):
+    t=time.monotonic()
+    try: return dict(ok=True,ip=str(ipaddress.ip_address(curl(port,scheme,'https://api.ipify.org').strip())),ms=round((time.monotonic()-t)*1000))
+    except Exception: return dict(ok=False,ip=None,ms=None)
+def worker():
+    geo={}; lastgeo=0; lastip=None
+    while True:
+        with ThreadPoolExecutor(2) as pool:
+            a=pool.submit(check,1080,'socks5h'); b=pool.submit(check,9000,'http'); s=a.result(); h=b.result()
+        now=int(time.time()); ip=h['ip'] or s['ip']; ok=s['ok'] and h['ok']
+        if ip and (ip!=lastip or now-lastgeo>3600):
+            try:
+                g=json.loads(curl(9000 if h['ok'] else 1080,'http' if h['ok'] else 'socks5h',f'https://ipwho.is/{ip}')); geo={k:g.get(k) for k in ('country','city')}; geo['isp']=g.get('connection',{}).get('isp'); lastip=ip; lastgeo=now
+            except Exception: geo={}; lastgeo=now; lastip=ip
+        with db() as c:
+            c.execute('insert into samples values (?,?,?,?,?)',(now,int(ok),s['ms'],h['ms'],ip)); c.execute('delete from samples where t<?',(now-86400,)); rows=c.execute('select * from samples order by t').fetchall()
+        events=[{'t':r[0],'ok':bool(r[1])} for i,r in enumerate(rows) if i and r[1]!=rows[i-1][1]]
+        with lock: state.update(interval=INTERVAL,socks=s,http=h,ip=ip,geo=geo if ip==lastip else {},updated=now,availability=round(100*sum(r[1] for r in rows)/len(rows),1),history=rows,events=events[-50:])
+        wake.wait(INTERVAL); wake.clear()
+APPS={'Prowlarr':9696,'Jellyfin':8096,'Sonarr':8989,'Radarr':7878,'Lidarr':8686,'Byparr':8192}
+SITES={'Google':'https://www.google.com/generate_204','GitHub':'https://github.com','YouTube':'https://www.youtube.com','Cloudflare':'https://www.cloudflare.com','TMDB':'https://www.themoviedb.org'}
+probe_lock=threading.Lock()
+def system_info():
+    root=Path('/host-proc') if Path('/host-proc/meminfo').exists() else Path('/proc')
+    m={k:int(v.split()[0])*1024 for k,v in (line.split(':',1) for line in (root/'meminfo').read_text().splitlines()) if k in ('MemTotal','MemAvailable','SwapTotal','SwapFree')}
+    def cpu(): return list(map(int,(root/'stat').read_text().splitlines()[0].split()[1:9]))
+    a=cpu(); time.sleep(.2); b=cpu(); d=[y-x for x,y in zip(a,b)]; total=sum(d)
+    disk=shutil.disk_usage(ROOT)
+    return dict(memory=m,cpu=round(100*(total-d[3]-d[4])/total,1) if total else None,uptime=float((root/'uptime').read_text().split()[0]),disk=dict(total=disk.total,free=disk.free),scope='host mount' if root.name=='host-proc' else 'Linux /proc (not container quota)')
+def probe(url,mode):
+    args=['curl','-q','-sS','-o','/dev/null','-w','%{http_code}','--max-time','10','--noproxy','*' if mode=='direct' else '']
+    if mode!='direct':
+        args+=['--proxy',f'{"http" if mode=="http" else "socks5h"}://{HOST}:{9000 if mode=="http" else 1080}']
+        if os.getenv('PROXY_USER'): args+=['--proxy-user',os.environ['PROXY_USER']+':'+os.getenv('PROXY_PASS','')]
+    t=time.monotonic()
+    try: return dict(code=subprocess.check_output(args+[url],text=True,stderr=subprocess.DEVNULL,timeout=12),ms=round((time.monotonic()-t)*1000))
+    except Exception: return dict(code='error',ms=None)
+PROFILE=ROOT/'profiles.json'
+profile_lock=threading.Lock()
+def profiles():
+    return json.loads(PROFILE.read_text()) if PROFILE.exists() else {}
+def valid_link(link):
+    u=urlsplit(link)
+    if u.scheme!='vless' or not u.hostname or not u.port or any(c.isspace() for c in link): raise ValueError()
+    uuid.UUID(u.username or '')
+    return link
+
+def save_profiles(data):
+    tmp=PROFILE.with_suffix('.tmp')
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+    with os.fdopen(fd,'w') as f: json.dump(data,f); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp,PROFILE)
+
+def activate(link):
+    valid_link(link)
+    old=CONF.read_bytes(); backup=ROOT/'vless.conf.previous'
+    fd=os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+    with os.fdopen(fd,'wb') as f: f.write(old)
+    with CONF.open('r+b') as f:
+        try: f.seek(0); f.write((link+'\n').encode()); f.truncate(); f.flush(); os.fsync(f.fileno())
+        except OSError:
+            f.seek(0); f.write(old); f.truncate(); raise
+
+def temperature():
+    result=[]
+    root=Path('/host-thermal') if Path('/host-thermal').exists() else Path('/sys/class/thermal')
+    for zone in root.glob('thermal_zone*'):
+        try: result.append({'name':(zone/'type').read_text().strip(),'c':round(int((zone/'temp').read_text())/1000,1)})
+        except (OSError,ValueError): pass
+    return result
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self,obj,status=200,html=False):
+        data=obj if html else json.dumps(obj).encode(); self.send_response(status); self.send_header('Content-Type','text/html; charset=utf-8' if html else 'application/json'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        if self.path=='/': self.reply((ROOT/'index.html').read_bytes(),html=True)
+        elif self.path=='/api/system':
+            try: self.reply(dict(system_info(), temperatures=temperature()))
+            except Exception: self.reply({'error':'System metrics unavailable'},503)
+        elif self.path=='/api/apps':
+            def test(item):
+                name,port=item
+                try:
+                    with socket.create_connection((HOST,port),timeout=1): ok=True
+                except OSError: ok=False
+                return dict(name=name,port=port,ok=ok)
+            with ThreadPoolExecutor(3) as pool: self.reply(list(pool.map(test,APPS.items())))
+        elif self.path=='/api/status':
+            with lock: self.reply(state)
+        else: self.reply({},404)
+    def do_POST(self):
+        if self.path not in ('/api/check','/api/link','/api/restore','/api/probe','/api/profiles','/api/dns'): return self.reply({},404)
+        try: authorized=hmac.compare_digest(self.headers.get('Authorization','').encode(),b'Bearer '+TOKEN.read_bytes().strip()) and bool(TOKEN.read_bytes().strip())
+        except OSError: authorized=False
+        if not authorized: return self.reply({'error':'Неверный токен'},403)
+        if self.path in ('/api/profiles','/api/dns'):
+            try:
+                n=int(self.headers.get('Content-Length','0'))
+                if not 0<n<=16384: raise ValueError()
+                data=json.loads(self.rfile.read(n))
+                if self.path=='/api/dns':
+                    host=data['host']
+                    if host not in [urlsplit(v).hostname for v in SITES.values()]: raise ValueError()
+                    if not probe_lock.acquire(False): return self.reply({'error':'Диагностика занята'},429)
+                    try:
+                        out=subprocess.check_output(['getent','ahosts',host],text=True,timeout=8)
+                        return self.reply({'addresses':sorted(set(line.split()[0] for line in out.splitlines() if line.split()))})
+                    finally: probe_lock.release()
+                with profile_lock:
+                    items=profiles(); action=data.get('action','list'); name=data.get('name','').strip()
+                    if action!='list' and not (0<len(name)<=80): raise ValueError()
+                    if action=='save':
+                        if name not in items and len(items)>=30: raise ValueError()
+                        items[name]=valid_link(data['link'].strip()); save_profiles(items)
+                    elif action=='capture':
+                        if name not in items and len(items)>=30: raise ValueError()
+                        items[name]=valid_link(CONF.read_text().strip()); save_profiles(items)
+                    elif action=='delete': del items[name]; save_profiles(items)
+                    elif action=='activate':
+                        with lock: activate(items[name])
+                    elif action!='list': raise ValueError()
+                    return self.reply({'names':sorted(items),'message':'Сохранено в конфигурацию. Перезапусти прокси вручную.' if action=='activate' else 'Готово'})
+            except Exception: return self.reply({'error':'Операция не выполнена: проверь данные и права доступа'},400)
+        if self.path=='/api/check': wake.set(); return self.reply({'ok':True})
+        if self.path=='/api/probe':
+            if not probe_lock.acquire(False): return self.reply({'error':'Диагностика уже выполняется'},429)
+            try:
+                n=int(self.headers.get('Content-Length','0'))
+                if not 0<n<=1024: raise ValueError()
+                name=json.loads(self.rfile.read(n))['site']; url=SITES[name]
+                return self.reply({mode:probe(url,mode) for mode in ('direct','http','socks')})
+            except Exception: return self.reply({'error':'Неверный запрос'},400)
+            finally: probe_lock.release()
+        try:
+            n=int(self.headers.get('Content-Length','0')); 
+            if not 0<n<=16384: raise ValueError()
+            payload=json.loads(self.rfile.read(n)); link=(ROOT/'vless.conf.previous').read_text().strip() if self.path=='/api/restore' else payload['link'].strip(); u=urlsplit(link)
+            if u.scheme!='vless' or not u.hostname or not u.username or not u.port or any(x.isspace() for x in link): raise ValueError()
+            with lock:
+                old=CONF.read_bytes(); backup=ROOT/'vless.conf.previous'; backup.write_bytes(old); backup.chmod(0o600)
+                # Preserve the inode of the existing Docker file bind mount.
+                with CONF.open('r+b') as f: f.seek(0); f.write((link+'\n').encode()); f.truncate(); f.flush(); os.fsync(f.fileno())
+            self.reply({'ok':True,'message':'Сохранено. Перезапусти контейнер vless-to-http через ZimaOS.'})
+        except Exception: self.reply({'error':'Не удалось сохранить ссылку. Проверь формат и права файла.'},400)
+import urllib.request,urllib.parse,http.cookiejar,secrets,base64
+# Imported into dashboard namespace before startup.
+settings_path=ROOT/'settings42.json'
+def settings():
+ try:return json.loads(settings_path.read_text())
+ except FileNotFoundError:return {}
+def write_settings(v):
+ p=settings_path.with_suffix('.tmp'); p.write_text(json.dumps(v)); p.chmod(0o600); p.replace(settings_path)
+def read_agent(name):
+ try:
+  j=json.loads((ROOT/name).read_text()); return j if -5<=time.time()-j['t']<120 else {}
+ except Exception:return {}
+def request_restart():
+ if not read_agent('agent-stats.json'):raise XUIError('Системный агент недоступен или данные устарели')
+ (ROOT/'restart.request').touch()
+def telegram(message):
+ s=settings(); token=s.get('telegram_token'); chat=s.get('telegram_chat')
+ if token and chat:
+  try:urllib.request.urlopen('https://api.telegram.org/bot'+token+'/sendMessage',urllib.parse.urlencode({'chat_id':chat,'text':message}).encode(),timeout=8).close()
+  except Exception:return False
+  return True
+ return False
+def monitor42():
+ prev=None; last_sample=None; last_action=0; failures=0; seen=0
+ while True:
+  try:
+   a=read_agent('agent-stats.json')
+   if a and a['t']!= (last_sample or {}).get('t'):
+    if last_sample and a['epoch']==last_sample['epoch'] and a['rx']>=last_sample['rx'] and a['tx']>=last_sample['tx']:
+     dt=a['t']-last_sample['t']; rx=a['rx']-last_sample['rx']; tx=a['tx']-last_sample['tx']
+     if 0<dt<120:
+      with db() as c:c.execute('insert into traffic42 values (?,?,?,?)',(a['t'],rx,tx,dt)); c.execute('delete from traffic42 where t<?',(time.time()-92*86400,))
+    last_sample=a
+   with lock: v=dict(state)
+   if v.get('updated',0)!=seen:
+    seen=v['updated']; ok=v['http']['ok'] or v['socks']['ok']; failures=0 if ok else failures+1
+    if prev is not None and prev!=ok:telegram('VLESS: '+('восстановлен' if ok else 'недоступен'))
+    prev=ok; s=settings()
+    if failures>=3 and time.time()-last_action>900 and read_agent('agent-stats.json') and (s.get('auto_restart') or (s.get('backup') and failures>=6)):
+     last_action=time.time()
+     if s.get('backup') and failures>=6:
+      with profile_lock:
+       link=profiles().get(s['backup'])
+       if link and CONF.read_text().strip()!=link:
+        with lock:activate(link)
+     if s.get('auto_restart') or (s.get('backup') and failures>=6):request_restart()
+  except Exception as exc: logging.warning('Monitor: %s',type(exc).__name__)
+  time.sleep(15)
+def traffic():
+ with db() as c:
+  rows=[dict(zip(('rx','tx'),c.execute('select coalesce(sum(rx),0),coalesce(sum(tx),0) from traffic42 where t>?',(time.time()-d*86400,)).fetchone())) for d in (1,7,30)]
+  r=c.execute('select t,rx,tx,dt from traffic42 order by t desc limit 1').fetchone()
+ a=read_agent('agent-stats.json')
+ return dict(updated=a.get('t'),periods=rows,speed=[r[1]/r[3],r[2]/r[3]] if r and time.time()-r[0]<120 else None,agent=bool(a))
+class XUIError(Exception): pass
+
+def api3():
+ s=settings(); base=s.get('xui_url','').strip().rstrip('/')
+ try: u=urlsplit(base); port=u.port
+ except ValueError: raise XUIError('3x-ui: неверный адрес или порт')
+ if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment: raise XUIError('3x-ui: укажи HTTP- или HTTPS-адрес с Web Base Path, без логина, пароля и параметров URL')
+ if u.scheme=='http' and s.get('xui_allow_http') is not True: raise XUIError('3x-ui: HTTP запрещён. Разреши HTTP в настройках и сохрани их; учётные данные передаются без шифрования')
+ mode=s.get('xui_mode','password')
+ token=s.get('xui_token','').strip()
+ if mode=='token':
+  if not token or any(ord(c)<33 or ord(c)>126 for c in token): raise XUIError('3x-ui: сохрани корректный API-токен')
+ elif mode=='password':
+  if not s.get('xui_user') or not s.get('xui_pass'): raise XUIError('3x-ui: сохрани логин и пароль перед проверкой')
+ else: raise XUIError('3x-ui: неизвестный режим авторизации')
+ if u.path.rstrip('/').endswith(('/panel','/login','/inbounds')): raise XUIError('3x-ui: убери /panel, /login или /inbounds из конца адреса')
+ class NoRedirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self,*args,**kwargs): return None
+ jar=http.cookiejar.CookieJar()
+ opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),urllib.request.HTTPCookieProcessor(jar))
+ origin=u.scheme+'://'+u.netloc
+ referer=base+'/'
+ def call(path,stage,data=None,html=False):
+  headers={'User-Agent':'VLESS-Dashboard/4.2.4','Referer':referer,'Accept':'text/html,application/xhtml+xml' if html else 'application/json, text/plain, */*'}
+  if not html: headers.update({'X-Requested-With':'XMLHttpRequest','Origin':origin})
+  if mode=='token': headers['Authorization']='Bearer '+token
+  if data is not None: headers['Content-Type']='application/x-www-form-urlencoded'
+  req=urllib.request.Request(base+path,data=data,headers=headers)
+  try:
+   with opener.open(req,timeout=10) as r:
+    raw=r.read(2097153)
+    if len(raw)>2097152: raise XUIError('3x-ui: слишком большой ответ')
+    if html:return raw
+    j=json.loads(raw)
+  except urllib.error.HTTPError as e:
+   hint='Проверь Web Base Path, права и версию API'
+   if e.code==403:hint='Доступ запрещён сервером; проверь журнал x-ui, ограничения IP, CSRF и версию панели'
+   elif 300<=e.code<400:hint='Перенаправление не выполнено; укажи конечный адрес панели'
+   raise XUIError(f'3x-ui ({stage}): HTTP {e.code}. {hint}') from None
+  except urllib.error.URLError as e:
+   reason=e.reason
+   if isinstance(reason,ssl.SSLCertVerificationError): msg='сертификат TLS не прошёл проверку; используй домен и доверенный сертификат'
+   elif isinstance(reason,socket.gaierror): msg='ошибка DNS'
+   elif isinstance(reason,ConnectionRefusedError): msg='соединение отклонено'
+   elif isinstance(reason,TimeoutError): msg='тайм-аут соединения'
+   else: msg='сетевая ошибка ('+type(reason).__name__+')'
+   raise XUIError(f'3x-ui ({stage}): {msg}') from None
+  except TimeoutError: raise XUIError(f'3x-ui ({stage}): тайм-аут') from None
+  except (ValueError,UnicodeError): raise XUIError(f'3x-ui ({stage}): ответ не JSON; проверь адрес панели') from None
+  if not isinstance(j,dict) or not j.get('success'): raise XUIError(f'3x-ui ({stage}): запрос отклонён; проверь учётные данные, 2FA и совместимость API')
+  return j
+ if mode=='password':
+  call('/','страница входа',html=True)
+  call('/login','вход',urllib.parse.urlencode({'username':s['xui_user'],'password':s['xui_pass']}).encode())
+ j=call('/panel/api/inbounds/list','API inbounds')
+ if not isinstance(j.get('obj'),list): raise XUIError('3x-ui: неожиданный формат списка inbounds')
+ return [{'remark':x.get('remark'),'up':x.get('up'),'down':x.get('down'),'enable':x.get('enable')} for x in j['obj']]
+class Handler42(Handler):
+ def authorized(self):
+  try:
+   raw=self.headers.get('Authorization',''); expected=TOKEN.read_text().strip()
+   if not expected:return False
+   if raw.startswith('Basic '):return hmac.compare_digest(base64.b64decode(raw[6:]).decode(),'admin:'+expected)
+   return False
+  except Exception:return False
+ def gate(self):
+  if self.authorized():return True
+  self.send_response(401);self.send_header('WWW-Authenticate','Basic realm="VLESS Dashboard"');self.send_header('Cache-Control','no-store');self.end_headers();return False
+ def do_GET(self):
+  if not self.gate():return
+  self.path=urlsplit(self.path).path
+  if self.path=='/favicon.ico': self.path='/icon.svg'
+  if self.path=='/api/settings42':return self.reply({k:v for k,v in settings().items() if k not in ('telegram_token','xui_pass','xui_token')})
+  if self.path=='/api/traffic':return self.reply(traffic())
+  if self.path=='/api/xray':return self.reply(read_agent('agent-logs.json'))
+  if self.path=='/manifest.webmanifest':
+   return self.reply({'name':'VLESS Dashboard','short_name':'VLESS','start_url':'/','display':'standalone','icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml'}]})
+  if self.path in ('/icon.svg','/sw.js'):
+   p=ROOT/self.path[1:]; self.send_response(200);self.send_header('Content-Type','image/svg+xml' if self.path.endswith('svg') else 'application/javascript');self.end_headers();self.wfile.write(p.read_bytes());return
+  super().do_GET()
+ def do_POST(self):
+  if not self.gate():return
+  self.path=urlsplit(self.path).path
+  if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc != self.headers.get('Host'):return self.reply({'error':'Invalid origin'},403)
+  if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Invalid origin or content type'},403)
+  if self.path not in ('/api/settings42','/api/restart','/api/speed','/api/xui','/api/qr','/api/telegram'):
+   self.headers.replace_header('Authorization','Bearer '+TOKEN.read_text().strip());return super().do_POST()
+  try:
+   n=int(self.headers.get('Content-Length','0')); 
+   if not 0<n<=16384: raise ValueError('Invalid request length')
+   d=json.loads(self.rfile.read(n))
+   if self.path=='/api/settings42':
+    s=settings()
+    for k in ('telegram_token','telegram_chat','backup','xui_url','xui_user','xui_pass','xui_token','xui_mode','auto_restart','xui_allow_http'):
+     if k in d and (k not in ('telegram_token','xui_pass','xui_token') or d[k]):
+      if k in ('auto_restart','xui_allow_http') and not isinstance(d[k],bool):raise ValueError()
+      if k not in ('auto_restart','xui_allow_http') and (not isinstance(d[k],str) or len(d[k])>2048):raise ValueError()
+      if k=='xui_mode' and d[k] not in ('token','password'):raise ValueError()
+      s[k]=d[k]
+    write_settings(s);return self.reply({'ok':True})
+   if self.path=='/api/restart':request_restart();return self.reply({'ok':True})
+   if self.path=='/api/telegram':return self.reply({'ok':telegram('VLESS Dashboard: тест')})
+   if self.path=='/api/xui':return self.reply(api3())
+   if self.path=='/api/qr':
+    import sys; sys.path.insert(0,str(ROOT/'vendor')); import qrcode,qrcode.image.svg,io
+    img=qrcode.make(valid_link(CONF.read_text().strip()),image_factory=qrcode.image.svg.SvgPathImage); b=io.BytesIO();img.save(b);return self.reply({'svg':base64.b64encode(b.getvalue()).decode()})
+   if not probe_lock.acquire(False):return self.reply({'error':'Busy'},429)
+   try:
+    args=['curl','-q','-fsS','--noproxy','','--proxy',f'http://{HOST}:9000','--max-time','25','-o','/dev/null','-w','%{speed_download}','https://speed.cloudflare.com/__down?bytes=5000000']; speed=float(subprocess.check_output(args,text=True,timeout=28));return self.reply({'download_mbps':round(speed*8/1e6,2)})
+   finally:probe_lock.release()
+  except XUIError as exc:return self.reply({'error':str(exc)},400)
+  except ModuleNotFoundError:return self.reply({'error':'QR: отсутствует библиотека vendor/qrcode; распакуй архив с сохранением каталогов'},503)
+  except Exception as exc:
+   logging.warning('Operation %s failed: %s',self.path,type(exc).__name__)
+   return self.reply({'error':'Операция не выполнена ('+type(exc).__name__+'); проверь настройки и журнал'},400)
+
+class Handler50(Handler42):
+ def do_GET(self):
+  path=urlsplit(self.path).path
+  if path not in ('/api/v50/summary','/api/v50/traffic'):return super().do_GET()
+  if not self.gate():return
+  if path.endswith('/summary'):
+   a=read_agent('agent-stats.json'); t=a.get('t'); return self.reply({'version':'5.0 Preview','agent_age_seconds':round(time.time()-t) if isinstance(t,(int,float)) else None,'system':system_info(),'traffic':traffic()})
+  with db() as c:
+   rows=c.execute("select date(t,'unixepoch'),sum(rx),sum(tx) from traffic42 group by 1 order by 1 desc limit 90").fetchall()
+  return self.reply({'days':[dict(date=r[0],rx=r[1],tx=r[2]) for r in rows]})
+
+# Extended administration; all routes inherit Basic authentication.
+import tempfile, zipfile, io
+class NoRedirect50(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*a,**k): return None
+
+def remote50(base,path,headers,allow=False,data=None):
+ u=urlsplit(base)
+ if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or (u.scheme=='http' and not allow): raise ValueError('URL or HTTP permission invalid')
+ op=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect50())
+ with op.open(urllib.request.Request(base.rstrip('/')+path,headers=headers,data=data),timeout=10) as r:
+  raw=r.read(4194305)
+  if len(raw)>4194304: raise ValueError('Response too large')
+  return json.loads(raw)
+
+def config50():
+ try:return json.loads((ROOT/'settings50.json').read_text())
+ except FileNotFoundError:return {'servers':{},'prowlarr':{}}
+
+def atomic50(name,obj):
+ fd,p=tempfile.mkstemp(dir=ROOT)
+ with os.fdopen(fd,'w') as f:json.dump(obj,f)
+ os.replace(p,ROOT/name)
+
+def event50(action):
+ with db() as c:
+  c.execute('create table if not exists events50(t real, action text)');c.execute('insert into events50 values (?,?)',(time.time(),action));c.execute('delete from events50 where t<?',(time.time()-90*86400,))
+
+def xui50(d,path,data=None):
+ name=d.get('server','default'); a=settings() if name=='default' else config50()['servers'][name]
+ token=a.get('xui_token','');
+ if not token or any(ord(c)<33 or ord(c)>126 for c in token):raise ValueError('API token required')
+ j=remote50(a['xui_url'],path,{'Authorization':'Bearer '+token,'Accept':'application/json','Content-Type':'application/json'},a.get('xui_allow_http') is True,data)
+ if not j.get('success'):raise ValueError('3x-ui rejected request')
+ return j.get('obj')
+
+class HandlerPlus(Handler50):
+ def do_POST(self):
+  path=urlsplit(self.path).path
+  if path!='/api/v50/action':return super().do_POST()
+  if not self.gate():return
+  if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):return self.reply({'error':'Origin'},403)
+  if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Origin or content type'},403)
+  try:
+   n=int(self.headers.get('Content-Length',0));assert 0<n<=32768
+   d=json.loads(self.rfile.read(n)); a=d['action']; c=config50()
+   if a=='servers': result=['default']+list(c['servers'])
+   elif a=='save_server':
+    name=d['server'];assert re.fullmatch(r'[A-Za-z0-9_-]{1,40}',name) and name!='default' and len(c['servers'])<30 or name in c['servers']
+    c['servers'][name]={'xui_url':d['url'],'xui_token':d['token'],'xui_allow_http':d.get('allow') is True};atomic50('settings50.json',c);result='Saved'
+   elif a=='clients':
+    rows=xui50(d,'/panel/api/inbounds/list');result=[]
+    for r in rows:
+     for client in json.loads(r.get('settings') or '{}').get('clients',[]):
+      result.append({'inbound':r['id'],**{k:client.get(k) for k in ('email','enable','expiryTime','totalGB')},'traffic':next(({k:t.get(k) for k in ('up','down','lastOnline')} for t in r.get('clientStats',[]) or [] if t.get('email')==client.get('email')),None)})
+   elif a=='vps':result=xui50(d,'/panel/api/server/status')
+   elif a=='online':result=xui50(d,'/panel/api/inbounds/onlines',b'{}')
+   elif a=='save_prowlarr':
+    c['prowlarr']={'url':d['url'],'token':d['token'],'allow':d.get('allow') is True};atomic50('settings50.json',c);result='Saved'
+   elif a=='prowlarr':
+    q=c['prowlarr'];result={}
+    for endpoint in ('system/status','health','indexer'):
+     v=remote50(q['url'],'/api/v1/'+endpoint,{'X-Api-Key':q['token']},q['allow']);result[endpoint]=[{k:x.get(k) for k in ('id','name','enable','message','type')} for x in v] if isinstance(v,list) else {k:v.get(k) for k in ('version','appName','startTime')}
+   elif a=='docker':result=read_agent('docker50.json')
+   elif a=='container':
+    assert d.get('confirm') is True and d['container'] in ('vless-to-http','prowlarr','byparr','flaresolverr') and d['operation'] in ('start','stop','restart')
+    assert read_agent('docker50.json');atomic50('docker50.request',{'container':d['container'],'operation':d['operation'],'t':time.time()});result='Queued; check Docker status'
+   elif a=='network':
+    result={m:probe('https://api.ipify.org',m) for m in ('direct','http','socks')}
+    for m in ('direct','http','socks'):
+     try:result[m]['ip']=subprocess.check_output(['curl','-q','-fsS','--max-time','8','--noproxy','*' if m=='direct' else '',* ([] if m=='direct' else ['--proxy',f'{"http" if m=="http" else "socks5h"}://{HOST}:{9000 if m=="http" else 1080}']),'https://api.ipify.org'],text=True,timeout=10).strip()
+     except Exception:result[m]['ip']=None
+   elif a=='events':
+    event50('events viewed')
+    with db() as con:result=con.execute('select t,action from events50 order by t desc limit 100').fetchall()
+   elif a=='backup':
+    assert d.get('confirm') is True
+    fd,tmp=tempfile.mkstemp(dir=ROOT,prefix='backup50-',suffix='.zip');os.close(fd)
+    with tempfile.TemporaryDirectory() as td:
+     snap=Path(td)/'history.sqlite'
+     with db() as src,sqlite3.connect(snap) as dst:src.backup(dst)
+     with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as z:
+      z.write(snap,'history.sqlite')
+      for name in ('vless.conf','profiles.json','settings50.json',settings_path.name,'admin.token','dashboard.py','index.html'):
+       if (ROOT/name).is_file():z.write(ROOT/name,name)
+    result={'file':Path(tmp).name,'warning':'Contains secrets; root-only local backup'}
+   else:raise ValueError('Unknown action')
+   event50(a);return self.reply({'result':result})
+  except urllib.error.HTTPError as ex:return self.reply({'error':'Remote HTTP '+str(ex.code)},400)
+  except Exception as ex:return self.reply({'error':type(ex).__name__+'; check configuration and API compatibility'},400)
+
+class Handler51(HandlerPlus):
+ def do_GET(self):
+  if urlsplit(self.path).path!='/api/update51':return super().do_GET()
+  if not self.gate():return
+  return self.reply(dict(read_agent('update51.status'),github=read_agent('github52.status')))
+ def do_POST(self):
+  if urlsplit(self.path).path!='/api/update51':return super().do_POST()
+  if not self.gate():return
+  if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):return self.reply({'error':'Origin'},403)
+  if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Origin or content type'},403)
+  try:
+   n=int(self.headers.get('Content-Length',0))
+   if not 0<n<=1024:raise ValueError()
+   d=json.loads(self.rfile.read(n))
+   if d.get('action') not in ('install','rollback','github_check','github_download') or d.get('confirm') is not True:raise ValueError()
+   atomic50('update51.request',{'action':d['action'],'t':time.time()});return self.reply({'message':'Запрос поставлен в очередь'})
+  except Exception:return self.reply({'error':'Invalid request'},400)
+
+if __name__=='__main__':
+    with db() as c: c.execute('create table if not exists samples(t integer,ok integer,socks integer,http integer,ip text)')
+    with db() as c: c.execute('create table if not exists traffic42(t real,rx integer,tx integer,dt real)')
+    threading.Thread(target=monitor42,daemon=True).start()
+    threading.Thread(target=worker,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',9001),Handler51).serve_forever()
