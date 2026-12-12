@@ -523,7 +523,7 @@ class Handler60(Handler51):
   if self.observer87():return self.reply({'error':'Read only'},403)
   if self.authorized():
    path=urlsplit(self.path).path
-   if path in ('/api/srp60','/api/update51','/api/v50/action','/api/settings42','/api/check','/api/link','/api/restore','/api/profiles','/api/dns','/api/probe'):
+   if path in ('/api/srp60','/api/update51','/api/v50/action','/api/settings42','/api/check','/api/link','/api/restore','/api/profiles','/api/dns','/api/probe','/api/restart','/api/speed','/api/xui','/api/qr','/api/telegram'):
     with db() as c:
      c.execute('CREATE TABLE IF NOT EXISTS audit87(t REAL,path TEXT)')
      c.execute('INSERT INTO audit87 VALUES (?,?)',(time.time(),path))

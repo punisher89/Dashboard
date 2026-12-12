@@ -10,7 +10,7 @@ server=ThreadingHTTPServer(('127.0.0.1',0),partial(SimpleHTTPRequestHandler,dire
 Thread(target=server.serve_forever,daemon=True).start()
 try:
  with sync_playwright() as p:
-  browser=p.chromium.launch()
+  browser=p.chromium.launch(executable_path=__import__('os').getenv('CHROMIUM_PATH'))
   for width in (1280,390):
    page=browser.new_page(viewport={'width':width,'height':900})
    errors=[];requests=[]

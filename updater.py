@@ -2,13 +2,15 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.7'
+UPDATER_VERSION='8.7.1'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status','history86.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
- fd=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY)
+ sync_dir(p.parent)
+def sync_dir(directory):
+ fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
  try:os.fsync(fd)
  finally:os.close(fd)
 def installed_updater_version():
@@ -68,8 +70,9 @@ def deploy(files):
    for path in ('/','/api/status'):
     with op.open(urllib.request.Request('http://192.168.1.94:9001'+path,headers={'Authorization':auth}),timeout=3) as r:
      body=r.read(2000000)
-     if path=='/api/status':assert isinstance(json.loads(body),dict)
-     else:assert hashlib.sha256(body).digest()==hashlib.sha256(files['index.html']).digest()
+     if path=='/api/status':
+      if not isinstance(json.loads(body),dict):raise ValueError('Invalid status')
+     elif body!=files['index.html']:raise ValueError('Unexpected HTML')
    break
   except Exception:time.sleep(2)
  else:raise RuntimeError('Health check failed')
@@ -80,7 +83,21 @@ def deploy(files):
   for n in HOST_NAMES:
    for cached in (S.parent/'__pycache__').glob(n[:-3]+'.*.pyc'):cached.unlink()
  if all(n in files for n in HOST_NAMES):
-  subprocess.run([sys.executable,'-m','py_compile',*(str(S.parent/n) for n in HOST_NAMES)],check=True,timeout=20)
+  subprocess.run([sys.executable,'-I','-B','-c',
+   'import sys; sys.path.insert(0,sys.argv[1]); import github_updates,updater',
+   str(S.parent)],check=True,timeout=20,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def stage87(data,version,signature):
+ atomic(S/'candidate.zip',data)
+ contents(S/'candidate.zip')
+ (S/'stage.zip').unlink(missing_ok=True)
+ sync_dir(S)
+ for name,b in [('stage-version',version.encode() if version else None),('stage.sig',signature)]:
+  if b is None:(S/name).unlink(missing_ok=True)
+  else:atomic(S/name,b)
+ sync_dir(S)
+ os.replace(S/'candidate.zip',S/'stage.zip')
+ sync_dir(S)
+
 def github(force=False,download=False):
  from github_updates import check
  cfgpath=S/'github.json'
@@ -93,7 +110,8 @@ def github(force=False,download=False):
   current=(S/'version').read_text().strip() if (S/'version').exists() else '5.2'
   result,data=check(cfg,current,download or cfg.get('auto_download',False))
   if data is not None:
-   atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');atomic(S/'stage-version',result['latest'].encode())
+   signature=result.pop('_signature',None)
+   stage87(data,result['latest'],signature)
   result['message']='GitHub check complete'
  except Exception as ex:result={'checked':time.time(),'message':'GitHub: '+type(ex).__name__}
  atomic(last,json.dumps(result).encode());atomic(R/'github52.status',json.dumps(result).encode());status(result['message']);return result.get('message')=='GitHub check complete' and data is not None
@@ -613,7 +631,9 @@ def diag84_http(url,key=None,proxy=None,xml=False):
  with op.open(req,timeout=5) as r:
   raw=r.read(1048577)
   if len(raw)>1048576:raise ValueError()
- if xml:
+ if url.endswith('/health'):
+  if raw!=b'ok':raise ValueError('Unexpected health response')
+ elif xml:
   root=ET.fromstring(raw)
   if root.tag!='caps':raise ValueError('Unexpected Torznab response')
  else:
@@ -736,7 +756,7 @@ def recovery85_probe():
  # Never start an intentionally stopped container.
  state=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',SRP_CONTAINER],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
  if state!='running':return 'skipped'
- code="import urllib.request,json; d=json.load(urllib.request.urlopen('http://127.0.0.1:8090/health',timeout=3)); assert isinstance(d,dict)"
+ code="import urllib.request,sys; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8090/health',timeout=3); sys.exit(0 if r.status==200 and r.read(3)==b'ok' else 1)"
  try:
   subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',code],timeout=8,stderr=subprocess.DEVNULL)
   return 'ok'
@@ -818,33 +838,80 @@ def srp60():
  result['t']=time.time()
  atomic(R/'srp60.status',json.dumps(result).encode())
 
-def recover87():
+ROLLBACK_STATE=('previous.zip','previous-version','version')
+
+def begin87(action,before,target):
+ # Keep rollback metadata separate from the archive that becomes previous.zip.
+ snapshot(S/'transaction.zip')
+ with (S/'transaction.zip').open('rb') as f:os.fsync(f.fileno())
+ contents(S/'transaction.zip')
+ state={}
+ for name in ROLLBACK_STATE:
+  path=S/name
+  state[name]=None
+  if path.exists():
+   data=path.read_bytes()
+   atomic(S/('saved-'+name),data)
+   state[name]=hashlib.sha256(data).hexdigest()
+ journal=dict(action=action,before=before,target=target,state=state,
+              sha256=hashlib.sha256((S/'transaction.zip').read_bytes()).hexdigest())
+ atomic(S/'transaction87.json',json.dumps(journal).encode())
+
+def finish87():
+ (S/'transaction87.json').unlink()
+ sync_dir(S)
+ for name in ['transaction.zip',*('saved-'+n for n in ROLLBACK_STATE)]:
+  (S/name).unlink(missing_ok=True)
+
+def recover87(failed=False):
  marker=S/'transaction87.json'
  if not marker.exists():return True
- (S/'auto-install').unlink(missing_ok=True)
  try:
+  (S/'auto-install').unlink(missing_ok=True)
+  sync_dir(S)
   d=json.loads(marker.read_text())
   p=S/'transaction.zip'
   if hashlib.sha256(p.read_bytes()).hexdigest()!=d['sha256']:raise ValueError('Snapshot mismatch')
+  saved={}
+  if 'state' in d:
+   for name in ROLLBACK_STATE:
+    digest=d['state'][name]
+    saved[name]=None
+    if digest is not None:
+     data=(S/('saved-'+name)).read_bytes()
+     if hashlib.sha256(data).hexdigest()!=digest:raise ValueError('Rollback mismatch')
+     saved[name]=data
+  else:saved['version']=d['before'].encode()
   deploy(contents(p))
-  atomic(S/'version',d['before'].encode())
-  marker.unlink()
-  status('Interrupted update restored')
-  history('recovery',d['before'],d['target'],'restored')
-  return True
+  for name,data in saved.items():
+   if data is None:(S/name).unlink(missing_ok=True)
+   else:atomic(S/name,data)
+  if d.get('action')=='install':
+   for name in ('stage.zip','stage-version','stage.sig'):(S/name).unlink(missing_ok=True)
+  sync_dir(S)
+  finish87()
  except Exception:
   status('Interrupted update: manual recovery required')
   return False
+ status('Update failed; previous files restored' if failed else 'Interrupted update restored')
+ history(d.get('action','recovery') if failed else 'recovery',d['before'],d['target'],'restored')
+ return True
 
 def main():
  S.mkdir(mode=0o700,parents=True,exist_ok=True)
  with (S/'lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
-  if not recover87():return
+  if (S/'transaction87.json').exists():
+   if not recover87() and sys.argv[1:]==['recover']:raise SystemExit(1)
+   return
+  if sys.argv[1:]==['recover']:return
   if len(sys.argv)>1 and sys.argv[1]=='stage':
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
-   atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
+   from github_updates import verify_signature
+   sig=p.with_name(p.name+'.sig')
+   signature=sig.read_bytes() if verify_signature(data,sig.read_bytes) else None
+   stage87(data,None,signature);status('Release staged by host administrator');return
   try:srp60();srp_auto64();sync72_tick();diag83_tick();recovery85_tick();history86_tick()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
@@ -878,28 +945,26 @@ def main():
   target_file=S/('stage-version' if action=='install' else 'previous-version')
   target=target_file.read_text().strip() if target_file.exists() else 'unknown'
   try:
-   files=contents(source); snapshot(S/'transaction.zip')
+   files=contents(source)
+   if action=='install':
+    from github_updates import verify_signature
+    verify_signature(source.read_bytes(),lambda:(S/'stage.sig').read_bytes())
+   begin87(action,before,target)
   except Exception:
    history(action,before,target,'validation_failed');raise
-  atomic(S/'transaction87.json',json.dumps({'before':before,'target':target,'sha256':hashlib.sha256((S/'transaction.zip').read_bytes()).hexdigest()}).encode())
-  status('Installing; dashboard will restart')
-  try:deploy(files)
-  except Exception:
-   (S/'auto-install').unlink(missing_ok=True)
+  try:
+   status('Installing; dashboard will restart')
+   deploy(files)
+   atomic(S/'previous.zip',(S/'transaction.zip').read_bytes())
+   atomic(S/'previous-version',before.encode())
+   if target!='unknown':atomic(S/'version',target.encode())
    if action=='install':
-    (S/'stage.zip').unlink(missing_ok=True);(S/'stage-version').unlink(missing_ok=True)
-   try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored');history(action,before,target,'restored');(S/'transaction87.json').unlink(missing_ok=True)
-   except Exception:status('Rollback health check failed; manual recovery required');history(action,before,target,'recovery_failed')
+    for name in ('stage.zip','stage-version','stage.sig'):(S/name).unlink(missing_ok=True)
+   sync_dir(S)
+  except Exception:
+   if not recover87(failed=True):history(action,before,target,'recovery_failed')
    return
-  atomic(S/'previous.zip',(S/'transaction.zip').read_bytes())
-  if action=='install':
-   source.unlink()
-   if (S/'stage-version').exists():
-    atomic(S/'previous-version',((S/'version').read_text() if (S/'version').exists() else '5.2').encode());os.replace(S/'stage-version',S/'version')
-  elif (S/'previous-version').exists():
-   v=(S/'version').read_bytes() if (S/'version').exists() else b'5.2';atomic(S/'version',(S/'previous-version').read_bytes());atomic(S/'previous-version',v)
-  (S/'transaction87.json').unlink(missing_ok=True)
-  (S/'transaction.zip').unlink(missing_ok=True)
+  finish87()
   history(action,before,target,'success')
   status('Update successful' if action=='install' else 'Rollback successful')
 if __name__=='__main__':main()

@@ -147,6 +147,48 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse((self.s/'transaction87.json').exists())
         self.assertFalse((self.s/'auto-install').exists())
 
+    def test_power_loss_during_install_and_rollback(self):
+        class PowerLoss(BaseException): pass
+        for action in ('install','rollback'):
+            for step in ('transaction87.json','updater.py','github_updates.py','previous.zip','previous-version','version','commit'):
+                with self.subTest(action=action,step=step):
+                    self.full_stage()
+                    previous=self.s/'previous.zip'
+                    previous.write_bytes((self.s/'stage.zip').read_bytes())
+                    (self.s/'previous-version').write_bytes(b'5.1')
+                    (self.s/'auto-install').touch()
+                    sentinel=self.r/'settings42.json'
+                    sentinel.write_bytes(b'private')
+                    saved={n:(self.s/n).read_bytes() for n in updater.ROLLBACK_STATE}
+                    real=updater.atomic
+                    def crash(p,*args,**kwargs):
+                        real(p,*args,**kwargs)
+                        if p.name==step: raise PowerLoss()
+                    with self.assertRaises(PowerLoss):
+                        if step=='commit':
+                            with patch.object(updater,'finish87',side_effect=PowerLoss): self.request(action)
+                        else:
+                            with patch.object(updater,'atomic',side_effect=crash): self.request(action)
+                    self.assertTrue(updater.recover87())
+                    self.assertTrue(updater.recover87())
+                    self.assert_files(self.old)
+                    self.assertEqual(sentinel.read_bytes(),b'private')
+                    for n in updater.HOST_NAMES:self.assertEqual((self.s.parent/n).read_bytes(),b'# old host\n')
+                    for n,b in saved.items():self.assertEqual((self.s/n).read_bytes(),b)
+                    self.assertFalse((self.s/'auto-install').exists())
+
+    def test_partial_web_write_and_corrupt_snapshot(self):
+        updater.begin87('install','5.4','5.5')
+        (self.r/'index.html').write_bytes(b'<ht')
+        original=(self.s/'transaction.zip').read_bytes()
+        (self.s/'transaction.zip').write_bytes(b'bad')
+        self.assertFalse(updater.recover87())
+        self.restart.assert_not_called()
+        self.assertTrue((self.s/'transaction87.json').exists())
+        (self.s/'transaction.zip').write_bytes(original)
+        self.assertTrue(updater.recover87())
+        self.assert_files(self.old)
+
     def test_auto_switch(self):
         self.request('auto_on')
         self.assertTrue(self.status()['auto'])

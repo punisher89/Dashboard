@@ -20,3 +20,10 @@ class ActiveDiagnosticsTests(unittest.TestCase):
    r=updater.diag84_chain(cfg,[])
   self.assertEqual([x['state'] for x in r],['error','ok','ok','skipped'])
   self.assertNotIn('secret',str(r))
+ def test_proxy_health_is_plain_text(self):
+  with patch('urllib.request.build_opener') as build:
+   response=build.return_value.open.return_value.__enter__.return_value
+   response.read.return_value=b'ok'
+   self.assertIn('OK',updater.diag84_http('http://localhost/health'))
+   response.read.return_value=b'{}'
+   with self.assertRaises(ValueError):updater.diag84_http('http://localhost/health')
