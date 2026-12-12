@@ -1,0 +1,34 @@
+name: Sync release notes
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release-notes.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update release descriptions from README
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, pathlib, json
+          source=pathlib.Path('README.md').read_text()
+          for section in re.split(r'^## ',source,flags=re.M)[1:]:
+              heading,_,body=section.partition('\n')
+              match=re.match(r'Dashboard (\d+\.\d+(?:\.\d+)?)(?:\b|$)',heading)
+              if not match: continue
+              tag='v'+match.group(1)
+              result=subprocess.run(['gh','release','view',tag,'--json','body'],capture_output=True,text=True)
+              if result.returncode: continue
+              old=json.loads(result.stdout)['body'] or ''
+              start='<!-- readme-notes:start -->'
+              end='<!-- readme-notes:end -->'
+              old=re.sub(re.escape(start)+r'.*?'+re.escape(end),'',old,flags=re.S).strip()
+              notes=old+'\n\n'+start+'\n## '+heading+'\n'+body.strip()+'\n'+end+'\n'
+              subprocess.run(['gh','release','edit',tag,'--notes-file','-'],input=notes,text=True,check=True)
+          PY
