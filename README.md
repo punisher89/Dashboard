@@ -238,3 +238,50 @@ RADARR_KEY=ваш_ключ_Radarr
 SRP 2.0 development adds configurable search strategies (`original`, `fallback`, `combined`, `russian`), up to four title variants, a configurable 10–60 second search budget, per-indexer strategy overrides, Torznab capabilities passthrough at `/<indexer-id>/caps`, translated searches on non-zero offset pages, multi-key deduplication (GUID, link, Torznab infohash), bounded XML responses, JSON analytics at authenticated `POST /admin` action `analytics`, and CSV export at authenticated `GET /analytics.csv?apikey=...` (up to 1,000 rows). CSV text fields are prefixed to mitigate spreadsheet formula injection.
 
 Admin actions: `save_settings` accepts `strategy`, `max_variants` (1–4), `budget_seconds` (10–60), `translation`, `cache_hours` and `result_limit`; `save_indexer_settings` accepts indexer `id` and strategy (`inherit` removes override). `indexer_settings` reads effective settings. Capabilities are proxied from Prowlarr's indexer caps endpoint; this does not yet automatically rewrite unsupported search parameters. Per-indexer settings currently override strategy only. Dashboard visual controls, full Prowlarr indexer synchronization, live Sonarr/Radarr validation and performance measurements on ZimaOS remain pending. Version remains 1.5.1 until the complete 2.0 test and release gates pass.
+
+## Media Center в Dashboard 9.0
+
+Откройте «Media Center» с главной. Добавьте экземпляр и укажите уникальный ID, название, адрес локального сервиса и ключ. Адрес должен содержать частный IPv4 и явный порт, например `http://192.168.1.94:8989`. Для qBittorrent используйте `пользователь:пароль`, для Sonarr, Radarr и Prowlarr — ключ API, для Jellyfin/Plex — токен. Подключение включённого экземпляра проверяется до сохранения. Пустое поле ключа при редактировании сохраняет ключ только при прежних типе и адресе. Удаление экземпляра удаляет подключение в Dashboard. Для защиты учётных данных при передаче используйте HTTPS для панели и интеграций, где доступно. HTTP предназначен для доверенной локальной сети.
+
+### Хостовая политика управления
+
+Файлы хоста хранятся в `/etc/vless-dashboard/releases`. Создавайте их от root с режимом 0600. Без `media90-control.json` управление Docker и автовосстановление выключены. Пример для интеграций с ID `sonarr` и `prowlarr`:
+
+```json
+{
+  "containers": ["sonarr", "prowlarr"],
+  "services": {
+    "sonarr": {"container": "sonarr", "requires": ["@docker", "prowlarr"], "recover": true},
+    "prowlarr": {"container": "prowlarr", "requires": ["@docker"], "recover": false}
+  }
+}
+```
+
+`containers` разрешает ручные start/stop/restart. `services` связывает экземпляры с контейнерами и задаёт прямые зависимости. Указывайте только сервисы, отказ которых действительно блокирует операцию экземпляра. Инфраструктурные узлы имеют ID `@dashboard`, `@docker`, `@network`, `@dns`, `@proxy`, `@srp`. Ошибка связи с зависимостью не доказывает неисправность самого экземпляра. Статус «Ожидание» означает отсутствие подтверждённых данных. Проверка прокси проверяет TCP-порт, проверка SRP — локальный `/health`. Доступность трекеров по этим проверкам не определяется.
+
+`recover: true` включает перезапуск конкретного контейнера. `failures` задаёт порог 3–20 проверок, `cooldown` — интервал 900–86400 секунд, `daily` — предел 1–3 попытки за сутки. Автоматический перезапуск требует локального IPv4 хоста, опубликованного Docker-порта, работающего контейнера и повторно подтверждённой ошибки соединения. Для определения локальных адресов используется `ip -j -4 address show`. При ошибке авторизации, смене контейнера или проблеме у зависимости перезапуск пропускается. После команды проверяется API того же экземпляра. Список контейнеров сверяйте с `docker ps -a`. Dashboard, VLESS и SRP сохраняют свои действующие команды и требуют отдельных настроек. Перед обслуживанием отключите `recover` и дождитесь завершения текущего цикла агента.
+
+### Уведомления и инциденты
+
+События хранятся в SQLite до 30 дней. MTTR рассчитывается по закрытым инцидентам, MTBF — по времени между окончанием предыдущего и началом следующего закрытого инцидента того же сервиса. Время определяется при очередной проверке. Экспорт CSV отдаёт текущий список до 200 инцидентов.
+
+Для внешней доставки создайте на хосте `media90-notify.json` с режимом 0600. `telegram` содержит поля `token` и `chat`, для webhook укажите `webhook` (HTTPS) и, при необходимости, `webhook_token` (Bearer). Достаточно настроить один канал. Укажите адрес получателя, которому можно передавать ID интеграций и статусы. Доставка ограничена тремя событиями за цикл, приоритет у результатов восстановления. Остальные события остаются доступны в панели. Перенаправления запрещены. Не включайте реальные токены в диагностические материалы.
+
+### HTTP API Media Center
+
+`GET /api/media90` возвращает экземпляры без секретов, диагностические данные, уведомления, инциденты и результат последней команды. Требуется Basic Auth администратора. Мутации используют `POST /api/media90`, `Content-Type: application/json` и `confirm: true`. Из браузера допустим текущий Origin. Запрос с учётными данными должен идти по HTTPS.
+
+| operation | Дополнительные поля |
+| --- | --- |
+| `save` (по умолчанию) | `instance` с `id,type,name,url,token,enabled` |
+| `delete` | `id` |
+| `refresh_media` | `id,media_id` (ID записи в виде строки) |
+| `torrent` | `id,hash,action` (pause/resume/delete, файлы при delete сохраняются) |
+| `docker` | `container,action` (start/stop/restart для разрешённых имён) |
+| `read` | `id` уведомления |
+
+HTTP 202 означает, что команда поставлена в очередь. Сопоставьте возвращённый `request_id` с `command.request_id` в GET. HTTP 409 означает занятый слот. Для безопасного повтора отправьте тот же `request_id` (32 строчные шестнадцатеричные цифры). Для получения аудита используйте `GET /api/audit87`.
+
+### Установка, обновление и восстановление
+
+Используйте ZIP и SHA256 из одного релиза. Пакеты предназначены для существующей установки ZimaOS. В обновлениях Dashboard установите подготовленный релиз и проверьте состояние Media Center. Для обновления SRP используйте его раздел в панели. Не меняйте bind mounts и не заменяйте файлы настроек или базы файлами из архива. Для резервного копирования реестра, политик и SQLite остановите таймер updater, дождитесь завершения службы и сохраните закрытую копию каталога releases. Не публикуйте её. Восстановление выполняйте при остановленном агенте, с правами 0600 на секретных файлах. Откат приложения через штатный updater не заменяет реестр Media Center. Инструкция по независимому восстановлению updater находится в разделе 8.7.1.

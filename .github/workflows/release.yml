@@ -2,7 +2,7 @@ name: Dashboard release
 on:
   push:
     branches: [main]
-    paths: [VERSION, .github/workflows/release.yml, tests/test_updater.py, tests/ui_browser.py]
+    paths: [VERSION]
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -52,7 +52,7 @@ jobs:
           python3 -m py_compile dashboard.py updater.py github_updates.py
           sh -n install-updater.sh
           name="vless-dashboard-${RELEASE_TAG#v}.zip"
-          zip "$name" dashboard.py index.html updater.py github_updates.py install-updater.sh README-GITHUB.txt components.json
+          zip "$name" dashboard.py index.html updater.py github_updates.py install-updater.sh README-GITHUB.txt README.md CHANGELOG.md ROADMAP.md components.json
           unzip -t "$name"
           sha256sum "$name" > "$name.sha256"
       - name: Optional release signature

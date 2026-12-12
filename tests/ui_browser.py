@@ -24,6 +24,18 @@ try:
              'services':[{'name':'=SRP','errors':1,'availability':50,'ms':12}],
              'points':[[time.time()-30,'=SRP',2,1,1,12]]}
      r.fulfill(json={'t':time.time(),'periods':{k:period for k in ('1','7','30')}})
+    elif path.endswith('/api/media90'):
+     if r.request.method=='POST':
+      state['media_action']=r.request.post_data_json
+      r.fulfill(status=202,json={'request_id':'a'*32})
+     else:
+      event={'id':'e'*32,'t':time.time(),'service':'qb','category':'recovery','state':'recovery_confirmed','seen':0}
+      if state.get('media_action',{}).get('operation')=='read':event['seen']=1
+      r.fulfill(json={'t':time.time(),'instances':[{'id':'qb','name':'Test qBittorrent','type':'qbittorrent','enabled':True}],
+                      'services':[{'id':'qb','state':'ok','transfer':{'torrents':[{'name':'Fixture torrent','hash':'1'*40,'progress':0.5,'eta':120,'ratio':1,'state':'downloading','dl_speed':10,'up_speed':4}]}}],
+                      'dependencies':[{'id':'qb','name':'qBittorrent','state':'blocked','causes':['@docker']},{'id':'@docker','name':'Docker','state':'error'}],
+                      'incidents':[{'id':'i','service':'qb','started':time.time()-30,'ended':time.time()}],
+                      'notifications':[event],'command':{'request_id':'a'*32,'state':'ok'}})
     elif path.endswith('/api/srp60'):
      if r.request.method=='POST':
       d=r.request.post_data_json;requests.append(d)
@@ -86,6 +98,18 @@ try:
    with page.expect_download() as download:page.locator('#history86CSV').click()
    assert download.value.suggested_filename=='dashboard-history-30d.csv'
    assert "'=SRP" in download.value.path().read_text()
+   page.locator('#nav').get_by_text('Media Center',exact=True).click()
+   expect(page.locator('#media90Cards')).to_contain_text('Недоступна зависимость')
+   expect(page.locator('#media90Cards')).to_contain_text('Причина: Docker')
+   page.get_by_role('combobox',name='Статус уведомлений').select_option('unread')
+   page.get_by_role('button',name='Прочитано',exact=True).click()
+   expect(page.locator('#media90Cards')).to_contain_text('Нет записей',timeout=8000)
+   page.get_by_text('Загрузки (1, до 50)',exact=True).click()
+   page.get_by_role('button',name='Пауза',exact=True).click()
+   assert state['media_action']['operation']=='torrent'
+   assert state['media_action']['hash']=='1'*40
+   with page.expect_download() as download:page.get_by_role('button',name='CSV инцидентов').click()
+   assert download.value.suggested_filename=='dashboard-incidents.csv'
    assert not errors,errors
    page.screenshot(path=f'/tmp/dashboard-{width}.png',full_page=True)
    page.close()

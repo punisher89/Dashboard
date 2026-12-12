@@ -129,6 +129,20 @@ def main():
             assert status()['message']=='Update failed; previous version restored',status()
             assert not status()['auto']
             verify(baseline);check_data()
+            print('MEDIA CENTER DOCKER CONTROL',flush=True)
+            image=subprocess.check_output(['docker','inspect','--format','{{.Image}}',updater.SRP_CONTAINER],text=True).strip()
+            control='dashboard-media-lifecycle'
+            run('docker','create','--name',control,image,'python','-c','import time; time.sleep(120)')
+            try:
+                first=updater.media90_docker(control,'start')
+                assert first[1]=='running'
+                second=updater.media90_docker(control,'restart',first)
+                assert first[0]==second[0] and first[2]!=second[2]
+                assert updater.media90_docker(control,'stop',second)[1]=='exited'
+                try:updater.media90_docker(control,'restart')
+                except ValueError:pass
+                else:raise AssertionError('Stopped container restarted')
+            finally:run('docker','rm','-f',control)
             print('ALL LIFECYCLE CHECKS PASSED',flush=True)
         finally:
             subprocess.run(['docker','logs','--tail','50',updater.SRP_CONTAINER],check=False)
