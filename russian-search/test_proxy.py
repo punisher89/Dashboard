@@ -98,19 +98,20 @@ class Tests(unittest.TestCase):
   with patch.object(proxy,'KEY','fixture'),patch.object(proxy,'PK','prowlarr'),patch.object(proxy,'fetch',return_value=b'<caps/>') as f:
    h.do_GET()
    self.assertEqual(h.reply.call_args.args[:2],(200,b'<caps/>'))
-   self.assertIn('/api/v1/indexer/12/caps',f.call_args.args[0])
+   self.assertIn('/12/api?t=caps',f.call_args.args[0])
   h.path='/analytics.csv?apikey=fixture';h.reply=Mock()
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'):
    h.do_GET()
    self.assertIn(b'timestamp,indexer,query',h.reply.call_args.args[1])
- def test_pagination_translates_nonzero_offset(self):
+ def test_pagination_preserves_nonzero_offset(self):
   from unittest.mock import Mock
   h=object.__new__(proxy.Handler);h.path='/12/api?t=tvsearch&q=Show&offset=100&apikey=fixture';h.reply=Mock()
   rss=b'<rss><channel><item><guid>1</guid></item></channel></rss>'
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'),patch.object(proxy,'resolve',return_value='Шоу'),patch.object(proxy,'upstream',return_value=rss) as up:
    h.do_GET()
    self.assertEqual(h.reply.call_args.args[0],200)
-   self.assertTrue(any(x.args[1].get('offset')=='100' for x in up.call_args_list))
+   self.assertEqual(up.call_count,1)
+   self.assertEqual(up.call_args.args[1]['offset'],'100')
  def test_route(self):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
