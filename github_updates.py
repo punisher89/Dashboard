@@ -1,4 +1,4 @@
-import json, re, hashlib, urllib.request, urllib.parse, time, os
+import json, re, hashlib, urllib.request, urllib.parse, time, os, subprocess, tempfile, stat
 from pathlib import Path
 REPO=re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
 def version(s):
@@ -32,4 +32,15 @@ def check(cfg,current,download=False):
  if not re.fullmatch('[0-9a-f]{64}',checksum): raise ValueError('Invalid checksum')
  data=asset(name,20000000)
  if hashlib.sha256(data).hexdigest()!=checksum: raise ValueError('Checksum mismatch')
+ verify_signature(data,lambda:asset(name+'.sig',8192))
  return result,data
+
+def verify_signature(data,signature):
+ key=Path('/etc/vless-dashboard/releases/trusted-release.pem')
+ if not key.exists():return False
+ st=key.lstat()
+ if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:raise ValueError('Unsafe trusted key')
+ with tempfile.TemporaryDirectory() as tmp:
+  p=Path(tmp);(p/'archive').write_bytes(data);(p/'signature').write_bytes(signature())
+  subprocess.run(['openssl','dgst','-sha256','-verify',str(key),'-signature',str(p/'signature'),str(p/'archive')],check=True,timeout=15,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ return True
