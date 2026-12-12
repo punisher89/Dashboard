@@ -154,7 +154,7 @@ def srp63(d):
   if a=='logs':
    raw=subprocess.check_output(['docker','logs','--tail','100','sonarr-russian-search'],timeout=8,stderr=subprocess.STDOUT,text=True)
    result['data']={'logs':raw[-24000:]}
-  elif a in ('overview','compare','delete','refresh','override','remove_override','settings','save_settings'):
+  elif a in ('overview','compare','delete','refresh','override','remove_override','settings','save_settings','indexer_settings','save_indexer_settings','analytics'):
    payload={k:d[k] for k in ('id','title','season','translation','cache_hours','result_limit','strategy','max_variants','budget_seconds') if k in d}
    payload['action']=a
    raw=subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',SRP63_CODE,json.dumps(payload)],timeout=70,text=True,stderr=subprocess.DEVNULL)
