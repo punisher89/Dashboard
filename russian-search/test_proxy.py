@@ -40,7 +40,7 @@ class Tests(unittest.TestCase):
    self.assertEqual(proxy.series_rows(),proxy.series_rows())
    self.assertEqual(f.call_count,1)
  def test_movie_cache_and_namespace(self):
-  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'TK','token'),patch.object(proxy,'fetch',return_value=b'{"title":"Фильм"}') as f:
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'TK','token'),patch.object(proxy,'fetch',return_value=json.dumps({'title':'Фильм'}).encode('utf-8')) as f:
    self.assertEqual(proxy.resolve({'t':'movie','tmdbid':'123'}),'Фильм')
    self.assertEqual(proxy.resolve({'t':'movie','tmdbid':'123'}),'Фильм')
    self.assertEqual(f.call_count,1)
