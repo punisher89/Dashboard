@@ -61,7 +61,7 @@ class Tests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'),patch.object(proxy,'resolve',return_value='Фильм'),patch.object(proxy,'upstream',return_value=rss) as search:
    h.do_GET()
    self.assertEqual(h.reply.call_args.args[0],200)
-   self.assertEqual(search.call_args.args[1],{'t':'movie','q':'Фильм 2020','cat':'2000'})
+   self.assertEqual(search.call_args_list[1].args[1],{'t':'movie','q':'Фильм 2020','cat':'2000'})
  def test_alias_variants(self):
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
    proxy.admin({'action':'aliases','id':'123','titles':['Другое название']})
@@ -70,6 +70,16 @@ class Tests(unittest.TestCase):
    self.assertEqual(proxy.transliterate('Фильм'),'film')
  def test_tmdb_alias_filter(self):
   self.assertEqual(proxy.aliases_from({'alternative_titles':{'titles':[{'iso_3166_1':'RU','title':'Фильм'},{'iso_3166_1':'US','title':'Movie'}]}}),['Фильм'])
+ def test_manual_alias_without_translation(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
+   proxy.admin({'action':'aliases','id':'movie:123','titles':['Ручное название']})
+   self.assertEqual(proxy.variants({'t':'movie','tmdbid':'123'},None),['Ручное название'])
+   proxy.admin({'action':'override','id':'movie:123','title':'Фильм'})
+   self.assertEqual(proxy.resolve({'t':'movie','tmdbid':'123'}),'Фильм')
+ def test_imdb_padding(self):
+  with patch.object(proxy,'fetch',return_value=b'{"movie_results":[{"id":42}]}') as f:
+   self.assertEqual(proxy.movie_id({'imdbid':'123'}),'42')
+   self.assertIn('tt0000123?',f.call_args.args[0])
  def test_route(self):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
