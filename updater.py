@@ -155,7 +155,7 @@ def srp63(d):
    raw=subprocess.check_output(['docker','logs','--tail','100','sonarr-russian-search'],timeout=8,stderr=subprocess.STDOUT,text=True)
    result['data']={'logs':raw[-24000:]}
   elif a in ('overview','compare','delete','refresh','override','remove_override','settings','save_settings','indexer_settings','save_indexer_settings','analytics'):
-   payload={k:d[k] for k in ('id','title','season','translation','cache_hours','result_limit','strategy','max_variants','budget_seconds') if k in d}
+   payload={k:d[k] for k in ('id','title','season','episode','kind','translation','cache_hours','result_limit','strategy','max_variants','budget_seconds','lookup_seconds','result_cache_seconds','indexer_parallelism','movie_strategy','tv_strategy') if k in d}
    payload['action']=a
    raw=subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',SRP63_CODE,json.dumps(payload)],timeout=70,text=True,stderr=subprocess.DEVNULL)
    result['data']=json.loads(raw)
@@ -1011,6 +1011,14 @@ def srp60():
    result['stats']={k:raw[k] for k in ('searches','cache_hits','cache_misses','translations','errors','original_results','russian_results','returned_results') if type(raw.get(k)) is int}
    result['stats']['version']=str(raw.get('version',''))[:20]
    result['stats']['tmdb_proxy']=raw.get('tmdb_proxy') is True
+   perf=raw.get('performance')
+   if isinstance(perf,dict) and isinstance(perf.get('services'),dict):
+    services={}
+    for name in ('tmdb','sonarr','radarr','prowlarr'):
+     row=perf['services'].get(name)
+     if isinstance(row,dict):
+      services[name]={k:row[k] for k in ('samples','p50_ms','p95_ms') if type(row.get(k)) is int and row[k]>=0}
+    result['stats']['performance']={'services':services,**{k:perf[k] for k in ('cache_hits','shared_requests') if type(perf.get(k)) is int and perf[k]>=0}}
  except Exception as ex:result['error']=type(ex).__name__
  result['t']=time.time()
  atomic(R/'srp60.status',json.dumps(result).encode())

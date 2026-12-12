@@ -127,4 +127,61 @@ class Tests(unittest.TestCase):
    self.assertEqual(proxy.admin({'action':'settings'})['settings'],saved)
    with self.assertRaises(ValueError):proxy.save_settings(dict(v,cache_hours=0))
    self.assertEqual({k:proxy.settings()[k] for k in v},v)
+ def test_result_cache_scope_and_expiry(self):
+  from collections import OrderedDict
+  rss=b'<rss><channel><item><guid>1</guid></item></channel></rss>'
+  with patch.object(proxy,'result_cache',OrderedDict()),patch.object(proxy,'upstream',return_value=rss) as upstream:
+   for idx,episode,ttl in [('1','1',20),('1','1',20),('2','1',20),('1','2',20),('1','1',0)]:
+    proxy.search_upstream(idx,{'t':'tvsearch','q':'Show','ep':episode},proxy.time.monotonic()+1,ttl,2)
+   self.assertEqual(upstream.call_count,4)
+   proxy.result_cache[('1',(('ep','1'),('q','Show'),('t','tvsearch')))]=(proxy.time.monotonic()-21,rss)
+   proxy.search_upstream('1',{'t':'tvsearch','q':'Show','ep':'1'},proxy.time.monotonic()+1,20,2)
+   self.assertEqual(upstream.call_count,5)
+
+ def test_concurrent_search_shares_upstream(self):
+  from concurrent.futures import ThreadPoolExecutor
+  import threading
+  first_started=threading.Event()
+  shared_started=threading.Event()
+  original_result=proxy.Future.result
+  def result(future,*args,**kwargs):
+   shared_started.set()
+   return original_result(future,*args,**kwargs)
+  def upstream(*args):
+   first_started.set()
+   if not shared_started.wait(2):raise TimeoutError()
+   return b'<rss><channel/></rss>'
+  with patch.object(proxy.Future,'result',result),patch.object(proxy,'upstream',side_effect=upstream) as request,ThreadPoolExecutor(2) as pool:
+   args=('123',{'t':'tvsearch','q':'Same'},proxy.time.monotonic()+3,0,1)
+   leader=pool.submit(proxy.search_upstream,*args)
+   self.assertTrue(first_started.wait(2))
+   follower=pool.submit(proxy.search_upstream,*args)
+   self.assertTrue(shared_started.wait(2))
+   self.assertEqual(leader.result(),follower.result())
+   request.assert_called_once()
+
+ def test_translation_budget_and_strategy_overrides(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
+   proxy.save_settings({'movie_strategy':'original','lookup_seconds':3,'result_cache_seconds':20,'indexer_parallelism':1})
+   self.assertEqual(proxy.indexer_settings('1',{'t':'movie'})['strategy'],'original')
+   self.assertEqual(proxy.indexer_settings('1',{'t':'tvsearch'})['strategy'],'fallback')
+   proxy.admin({'action':'save_indexer_settings','id':'1','strategy':'combined'})
+   self.assertEqual(proxy.indexer_settings('1',{'t':'movie'})['strategy'],'combined')
+   for setting,value in [('lookup_seconds',31),('result_cache_seconds',121),('indexer_parallelism',0),('tv_strategy','bad')]:
+    with self.assertRaises(ValueError):proxy.save_settings({setting:value})
+
+ def test_compare_unique_results_on_partial_page(self):
+  original=b'<rss xmlns:t="http://torznab.com/schemas/2015/feed"><channel><t:response total="10" offset="0"/><item><guid>1</guid></item></channel></rss>'
+  translated=b'<rss><channel><item><guid>1</guid></item><item><guid>2</guid></item></channel></rss>'
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'resolve',return_value='Шоу'),patch.object(proxy,'upstream',side_effect=[original,translated]) as search:
+   result=proxy.admin({'action':'compare','id':'1','title':'Show','season':'2','episode':'3'})
+   self.assertEqual((result['original'],result['russian'],result['unique'],result['extra']),(1,2,2,1))
+   self.assertEqual(set(result['timings']),{'original','lookup','russian'})
+   self.assertEqual(search.call_args.args[1]['ep'],'3')
+ def test_compare_lookup_timeout_still_reports_original(self):
+  raw=b'<rss><channel><item><guid>1</guid></item></channel></rss>'
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'resolve',side_effect=TimeoutError),patch.object(proxy,'upstream',return_value=raw) as upstream:
+   result=proxy.admin({'action':'compare','id':'12','title':'Show'})
+   self.assertEqual((result['original'],result['unique'],result['warning']),(1,1,'lookup'))
+   upstream.assert_called_once()
 if __name__=='__main__': unittest.main()

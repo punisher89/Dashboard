@@ -94,3 +94,10 @@ Dashboard → Russian Search → Обновления → Проверить →
 Объединение выдачи сохраняет порядок оригинального поиска, затем добавляет уникальные результаты русского поиска до лимита. Элементы без GUID, ссылки и названия больше не считаются одним результатом. Метаданные канала сохраняются. Убраны названия поисков и TVDB ID из информационных логов контейнера. Локальная история в SQLite остаётся доступной через авторизованный API. Схема базы, переменные окружения, порты и настройки Docker не меняются.
 
 SRP 2.0: configurable strategies, per-indexer overrides, bounded title cache, CSV analytics, Sonarr/Radarr support. Dashboard source supports opt-in periodic synchronization for one selected target (Sonarr or Radarr); requires a corresponding Dashboard update. Configure RADARR_URL and RADARR_KEY in .env and recreate the proxy before using Radarr. Nonzero offset and incomplete Torznab pages retain upstream pagination rather than merging translated results. Network budgets are best-effort socket timeouts, not hard deadlines. Live installations require local validation.
+
+## Настройки поиска в ветке разработки
+
+Dashboard предлагает три профиля. Выбор заполняет поля, а кнопка «Сохранить» применяет значения.
+В расширенных настройках можно задать отдельные стратегии для фильмов и сериалов. Явная стратегия индексатора имеет приоритет. Бюджет подбора названия учитывает обращения к библиотеке и TMDB. Значение 0 использует общий бюджет.
+Кэш выдачи выключен по умолчанию. При включении он хранит успешные ответы Prowlarr в памяти до 120 секунд в пределах 4 МиБ. Идентификатор индексатора и все параметры Torznab входят в ключ кэша. Одинаковые одновременные запросы используют один вызов Prowlarr. Включение кэша может временно скрыть только что появившиеся результаты до истечения TTL.
+p50 и p95 рассчитываются по последним 128 сетевым попыткам на сервис в текущем процессе. Сравнение поиска показывает исходную и русскую выборки, число уникальных результатов и задержку каждого этапа. Схема SQLite сохраняется.

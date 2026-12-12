@@ -693,10 +693,21 @@ class Handler60(Handler51):
      if 'strategy' in d:
       if d['strategy'] not in ('original','fallback','combined','russian'):raise ValueError()
       req['strategy']=d['strategy']
-     for key,lo,hi in (('max_variants',1,4),('budget_seconds',10,60)):
+     for key,lo,hi in (('max_variants',1,4),('budget_seconds',10,60),('lookup_seconds',0,30),('result_cache_seconds',0,120),('indexer_parallelism',1,4)):
       if key in d:
        if type(d[key]) is not int or not lo<=d[key]<=hi:raise ValueError()
        req[key]=d[key]
+     for key in ('movie_strategy','tv_strategy'):
+      if key in d:
+       if d[key] not in ('inherit','original','fallback','combined','russian'):raise ValueError()
+       req[key]=d[key]
+    if req['operation']=='compare':
+     if 'kind' in d:
+      if d['kind'] not in ('tvsearch','movie'):raise ValueError()
+      req['kind']=d['kind']
+     if 'episode' in d:
+      if not isinstance(d['episode'],str) or not re.fullmatch(r'[0-9]{0,3}',d['episode']):raise ValueError()
+      req['episode']=d['episode']
     if req['operation']=='save_indexer_settings':
      if d.get('strategy') not in ('inherit','original','fallback','combined','russian'):raise ValueError()
      req['strategy']=d['strategy']
