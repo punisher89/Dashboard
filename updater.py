@@ -1264,8 +1264,26 @@ def media90_dependencies(rows,services):
   if row['enabled']:kinds.setdefault(row['type'],[]).append(states.get(row['id'],'unknown'))
  return [{'type':kind,'state':'ok' if all(x=='ok' for x in values) else 'degraded' if any(x=='error' for x in values) else 'unknown'} for kind,values in sorted(kinds.items())]
 
+
+def media90_apply():
+ p=R/'media90.request'
+ if not p.exists():return
+ try:
+  if p.is_symlink() or not p.is_file() or p.stat().st_size>8192:raise ValueError('Invalid request')
+  d=json.loads(p.read_text())
+  if not 0<=time.time()-d['t']<180:raise ValueError('Expired request')
+  rows=media90_registry()
+  row=d['instance']
+  old=next((x for x in rows if x['id']==row['id']),None)
+  if old and not row.get('token'):row['token']=old['token']
+  rows=media90_validate([x for x in rows if x['id']!=row['id']]+[row])
+  atomic(S/'media90.json',json.dumps(rows).encode(),0o600)
+  (S/'media90.poll').unlink(missing_ok=True)
+ finally:p.unlink(missing_ok=True)
+
 def media90_tick():
  try:
+  media90_apply()
   rows=media90_registry()
   state={'instances':media90_public(rows),'error':None}
   state.update(media90_poll(rows,time.time()))
