@@ -10,3 +10,6 @@
 !/.github/
 !/.github/workflows/
 !/.github/workflows/release.yml
+!/tests/
+!/tests/test_updater.py
+!/.github/workflows/tests.yml
