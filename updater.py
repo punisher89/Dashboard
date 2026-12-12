@@ -479,7 +479,7 @@ def sync72_config():
  try:
   d=json.loads((S/'sync72.json').read_text())
   if d.get('interval') not in (900,1800,3600,21600,86400):raise ValueError()
-  return {'enabled':d.get('enabled') is True and bool(d.get('ids')),'interval':d['interval'],'last':float(d.get('last',0)),'ids':[i for i in d.get('ids',[]) if type(i) is int and i>0][:200]}
+  return {'enabled':d.get('enabled') is True and bool(d.get('ids')),'interval':d['interval'],'last':float(d.get('last',0)),'ids':[i for i in d.get('ids',[]) if type(i) is int and i>0][:200],**({'target':'radarr'} if d.get('target')=='radarr' else {})}
  except (OSError,ValueError,TypeError):return {'enabled':False,'interval':3600,'last':0,'ids':[]}
 def sync72_save(d):
  atomic(S/'sync72.json',json.dumps(d).encode())
@@ -497,6 +497,8 @@ def sync72_control(req):
   ids=req.get('ids')
   if not isinstance(ids,list) or not 1<=len(ids)<=200 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
   d.update(enabled=True,interval=req['interval'],last=0,ids=sorted(set(ids)))
+  if req.get('target')=='radarr':d['target']='radarr'
+  else:d.pop('target',None)
  elif op=='now':
   if not d['enabled']:raise ValueError()
   d['last']=0
@@ -508,7 +510,7 @@ def sync72_tick(now=None):
  if not d['enabled'] or not d['ids'] or (0<=now-d['last']<d['interval']):return
  # Persist attempt before network I/O; no rapid retries after failure.
  d['last']=now;sync72_save(d)
- result=sync71({'operation':'auto','ids':d['ids']})
+ result=sync71({'operation':'auto','ids':d['ids'],**({'target':'radarr'} if d.get('target')=='radarr' else {})})
  rows=result.get('rows',[])
  summary={'t':result['t'],'found':len(rows),'created':sum(r['state']=='created' for r in rows),'connected':sum(r['state']=='connected' for r in rows),'conflicts':sum(r['state']=='conflict' for r in rows),'pending':sum(r['state']=='ready' for r in rows),'failed':sum(r['state'] not in ('created','connected','conflict','ready') for r in rows),'error':result.get('error'),'rows':rows}
  sync72_status(d,summary)
