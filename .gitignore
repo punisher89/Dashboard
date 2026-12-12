@@ -26,3 +26,6 @@
 !/russian-search/README.txt
 !/russian-search/update.sh
 !/russian-search/test_proxy.py
+
+!/tests/srp_lifecycle.py
+!/.github/workflows/proxy-lifecycle.yml
