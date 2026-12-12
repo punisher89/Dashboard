@@ -313,7 +313,9 @@ class Handler(BaseHTTPRequestHandler):
   if u.path=='/analytics.csv':
    with closing(database()) as c:
     rows=c.execute('SELECT t,idx,q,ru,original,russian,ms,error FROM searches ORDER BY rowid DESC LIMIT 1000').fetchall()
-   out=io.StringIO(); w=csv.writer(out);w.writerow(['timestamp','indexer','query','translated','original','translated_results','duration_ms','error']);w.writerows(rows)
+   out=io.StringIO(); w=csv.writer(out);w.writerow(['timestamp','indexer','query','translated','original','translated_results','duration_ms','error'])
+   safe=lambda v:('\\u200b'+str(v)) if isinstance(v,str) and v[:1] in ('=','+','-','@','\\t','\\r') else v
+   w.writerows([[safe(v) for v in row] for row in rows])
    return self.reply(200,out.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8')
   caps=re.fullmatch(r'/([0-9]+)/caps',u.path)
   if caps:
