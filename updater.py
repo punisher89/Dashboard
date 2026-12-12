@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.2'
+UPDATER_VERSION='8.3'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -531,6 +531,66 @@ def config81(d):
  result['t']=time.time()
  atomic(R/'config81.status',json.dumps(result).encode())
 
+
+def diag83_config():
+ try:
+  d=json.loads((S/'diag83.json').read_text())
+  if d['interval'] not in (300,900,1800,3600):raise ValueError()
+  return {'enabled':d['enabled'] is True,'interval':d['interval'],'last':float(d['last'])}
+ except (OSError,ValueError,TypeError,KeyError):return {'enabled':True,'interval':900,'last':0}
+def diag83_save(d):
+ atomic(S/'diag83.json',json.dumps(d).encode())
+def diag83_control(req):
+ d=diag83_config()
+ op=req.get('operation')
+ if op=='off':d['enabled']=False
+ elif op=='on':
+  if req.get('interval') not in (300,900,1800,3600):raise ValueError()
+  d.update(enabled=True,interval=req['interval'],last=0)
+ elif op=='now':diag83_tick(force=True);return
+ else:raise ValueError()
+ diag83_save(d)
+ diag83_publish(d)
+def diag83_publish(d,result=None):
+ try:old=json.loads((R/'diag83.status').read_text())
+ except (OSError,ValueError):old={}
+ atomic(R/'diag83.status',json.dumps(dict(d,t=time.time(),next=d['last']+d['interval'] if d['enabled'] else None,result=result if result is not None else old.get('result',{}))).encode())
+def diag83_rows(indexers,statuses,now):
+ import datetime
+ from urllib.parse import urlsplit
+ def timestamp(v):
+  try:return datetime.datetime.fromisoformat(str(v).replace('Z','+00:00')).timestamp()
+  except (ValueError,TypeError,OverflowError):return None
+ byid={r.get('indexerId'):r for r in statuses if isinstance(r,dict)}
+ rows=[]
+ for x in indexers[:500]:
+  if not isinstance(x,dict) or type(x.get('id')) is not int:continue
+  st=byid.get(x['id'],{})
+  until=timestamp(st.get('disabledTill'))
+  first=timestamp(st.get('initialFailure'))
+  last=timestamp(st.get('mostRecentFailure'))
+  enabled=any(x.get(k) is True for k in ('enableRss','enableAutomaticSearch','enableInteractiveSearch'))
+  state='disabled' if not enabled else 'blocked' if until and until>now else 'failure_recorded' if last and last>0 else 'no_failure_reported'
+  rows.append({'id':x['id'],'name':str(x.get('name',''))[:160],'state':state,'until':until if until and until>now else None,'first_failure':first if first and first>0 else None,'last_failure':last if last and last>0 else None,'rss':x.get('enableRss') is True,'automatic':x.get('enableAutomaticSearch') is True,'interactive':x.get('enableInteractiveSearch') is True})
+ return rows
+def diag83_tick(now=None,force=False):
+ now=time.time() if now is None else now
+ d=diag83_config()
+ if not force and (not d['enabled'] or 0<=now-d['last']<d['interval']):return
+ d['last']=now;diag83_save(d)
+ result={'checked':now}
+ try:
+  cfg=config81_read()
+  indexers=rotation82_api(cfg,'/api/v3/indexer')
+  statuses=rotation82_api(cfg,'/api/v3/indexerstatus')
+  if not isinstance(indexers,list) or not isinstance(statuses,list):raise ValueError()
+  rows=diag83_rows(indexers,statuses,now)
+  result.update(rows=rows,total=len(rows),counts={k:sum(r['state']==k for r in rows) for k in ('disabled','blocked','failure_recorded','no_failure_reported')})
+ except Exception as ex:
+  result['error']=type(ex).__name__
+  if getattr(ex,'code',None) in (401,403,404,429,500,502,503,504):result['http']=ex.code
+ diag83_publish(d,result)
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -540,13 +600,14 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto','srp_config') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto','srp_config','srp_diag') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
    elif d['action']=='srp_admin':srp63(d)
    elif d['action']=='srp_sync':sync71(d)
    elif d['action']=='srp_sync_auto':sync72_control(d)
    elif d['action']=='srp_config':config81(d)
+   elif d['action']=='srp_diag':diag83_control(d)
    elif d['action']=='srp_update':
     if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
     srp_update64(d['operation'])
@@ -571,7 +632,7 @@ def main():
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
-  try:srp60();srp_auto64();sync72_tick()
+  try:srp60();srp_auto64();sync72_tick();diag83_tick()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
   if not q.exists():
