@@ -10,7 +10,7 @@ PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.
 R=os.getenv('RADARR_URL','http://192.168.1.94:7878').rstrip('/'); RK=os.getenv('RADARR_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='1.4'
+VERSION='1.5'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
@@ -35,7 +35,32 @@ def fetch(url,headers=None):
   if len(b)>8*1024*1024: raise ValueError('response too large')
   return b
 
-def norm(s): return ''.join(c for c in s.casefold() if c.isalnum())
+def norm(s): return ''.join(c for c in s.casefold().replace('ё','е') if c.isalnum())
+def transliterate(s):
+ table=dict(zip('абвгдежзийклмнопрстуфхцчшщъыьэюя','a b v g d e zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya'.split()))
+ return ''.join(table.get(c,c).replace('_','') for c in s.casefold().replace('ё','е'))
+def aliases_from(data):
+ rows=data.get('alternative_titles',{})
+ return [r.get('title','') for r in rows.get('titles',rows.get('results',[])) if r.get('iso_3166_1') in ('RU','BY','KZ') and isinstance(r.get('title'),str) and re.search('[А-Яа-яЁё]',r['title'])][:10]
+def store_aliases(c,key,data):
+ c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
+ c.execute('INSERT OR REPLACE INTO aliases VALUES(?,?)',(key,json.dumps(aliases_from(data))))
+def variants(q,title):
+ if not title:return []
+ key=movie_id(q) if is_movie(q) else q.get('tvdbid','')
+ if key and is_movie(q):key='movie:'+key
+ with closing(database()) as c,c:
+  c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
+  c.execute('CREATE TABLE IF NOT EXISTS manual_aliases(id TEXT PRIMARY KEY,value TEXT)')
+  rows=[c.execute('SELECT value FROM '+table+' WHERE id=?',(key,)).fetchone() for table in ('manual_aliases','aliases')]
+ candidates=[title]+[v for row in rows if row for v in json.loads(row[0])]+[title.replace('ё','е').replace('Ё','Е'),transliterate(title)]
+ seen={q.get('q','').casefold()};out=[]
+ for v in candidates:
+  v=v.strip()
+  if 0<len(v)<=200 and v.casefold() not in seen:
+   seen.add(v.casefold());out.append(v)
+ return out[:2]
+
 DEFAULT_SETTINGS={'translation':True,'cache_hours':168,'result_limit':500}
 def settings():
  with closing(database()) as c,c:
@@ -100,9 +125,10 @@ def resolve_movie(q,cfg=None):
   if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1);return row[0] or None
   bump(cache_misses=1)
-  data=json.loads(fetch('https://api.themoviedb.org/3/movie/'+tid+'?language=ru-RU',{'Authorization':'Bearer '+TK}))
+  data=json.loads(fetch('https://api.themoviedb.org/3/movie/'+tid+'?language=ru-RU&append_to_response=alternative_titles',{'Authorization':'Bearer '+TK}))
   title=data.get('title','')
   title=title if re.search('[А-Яа-яЁё]',title) else ''
+  store_aliases(c,key,data)
   c.execute('INSERT OR REPLACE INTO titles VALUES(?,?,?)',(key,title,time.time()))
   return title or None
 
@@ -133,8 +159,9 @@ def resolve(q,cfg=None):
   headers={'Authorization':'Bearer '+TK}
   found=json.loads(fetch('https://api.themoviedb.org/3/find/'+vid+'?external_source=tvdb_id',headers)).get('tv_results',[])
   if len(found)!=1: return None
-  data=json.loads(fetch('https://api.themoviedb.org/3/tv/'+str(int(found[0]['id']))+'?language=ru-RU',headers))
+  data=json.loads(fetch('https://api.themoviedb.org/3/tv/'+str(int(found[0]['id']))+'?language=ru-RU&append_to_response=alternative_titles',headers))
   title=data.get('name',''); title=title if re.search('[А-Яа-яЁё]',title) else ''
+  store_aliases(c,vid,data)
   c.execute('INSERT OR REPLACE INTO titles VALUES (?,?,?)',(vid,title,time.time()))
   return title or None
 
@@ -174,6 +201,13 @@ def record(idx,q,ru,n,rn,start,error):
 def admin(d):
  a=d.get('action')
  if a=='settings':return {'settings':settings(),'connections':{'prowlarr':bool(PK),'sonarr':bool(SK),'radarr':bool(RK),'tmdb':bool(TK),'proxy':bool(KEY),'tmdb_proxy':bool(tmdb_proxy)}}
+ if a=='aliases':
+  key=str(d.get('id','')); values=d.get('titles')
+  if not re.fullmatch(r'(?:movie:)?[0-9]{1,12}',key) or not isinstance(values,list) or len(values)>10 or any(not isinstance(v,str) or not 0<len(v.strip())<=200 for v in values):raise ValueError('Aliases')
+  with closing(database()) as c,c:
+   c.execute('CREATE TABLE IF NOT EXISTS manual_aliases(id TEXT PRIMARY KEY,value TEXT)')
+   c.execute('INSERT OR REPLACE INTO manual_aliases VALUES(?,?)',(key,json.dumps(values)))
+  return {'ok':True}
  if a=='save_settings':return {'settings':save_settings(d)}
  if a=='overview':
   with closing(database()) as c,c:
@@ -238,17 +272,17 @@ class Handler(BaseHTTPRequestHandler):
       try:title=resolve(q,cfg) if cfg['translation'] else None
       finally:original=pending.result()
      n=count(original); bump(original_results=n)
-     if title and norm(title)!=norm(q.get('q','')):
-      translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
+     for variant in variants(q,title) if title else []:
+      translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=variant
       if is_movie(q) and not q.get('year'):
        year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?$',q.get('q',''))
        if year:translated['q']=title+' '+year[1]
       log.info('Russian query indexer=%s',idx)
-      russian=upstream(idx,translated); rn=count(russian)
+      russian=upstream(idx,translated); rn+=count(russian)
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
-      bump(translations=1,russian_results=rn)
+      bump(translations=1,russian_results=count(russian))
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
-     else: log.info('Results original=%s; no distinct translation',n)
+      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))):break
     except Exception as e:
      if original is None:raise
      error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
