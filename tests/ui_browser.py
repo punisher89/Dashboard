@@ -47,7 +47,13 @@ try:
    page.get_by_role('button',name='Выше: SOCKS5',exact=True).click()
    assert page.locator('#widgetGrid > section').first.get_attribute('data-widget')=='1'
    if width==1280:
-    page.locator('[data-widget="1"] .drag882').drag_to(page.locator('[data-widget="2"]'),target_position={'x':20,'y':20})
+    source=page.locator('[data-widget="1"] .drag882')
+    target=page.locator('[data-widget="2"]')
+    source.hover()
+    page.mouse.down()
+    target.hover(position={'x':20,'y':20})
+    target.hover(position={'x':25,'y':25})
+    page.mouse.up()
     expect(page.locator('#widgetGrid > section').first).to_have_attribute('data-widget','0')
    page.reload()
    expect(page.locator('[data-widget="1"]')).to_have_attribute('data-wide','true')
