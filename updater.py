@@ -1106,14 +1106,14 @@ def media90_registry():
 def media90_public(rows):
  return [{k:r[k] for k in ('id','type','name','url','enabled')}|{'configured':bool(r['token'])} for r in rows]
 
-MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20'},'prowlarr':{'health':'/api/v1/system/status'},'jellyfin':{'health':'/System/Info'},'plex':{'health':'/identity'}}
+MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20'},'prowlarr':{'health':'/api/v1/system/status','indexers':'/api/v1/indexer'},'jellyfin':{'health':'/System/Info'},'plex':{'health':'/identity'}}
 def media90_get(row,operation):
  from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
  class NoRedirect(HTTPRedirectHandler):
   def redirect_request(self,*a,**kw):return None
  row=media90_validate([row])[0]
  if not row['enabled']:raise ValueError('Disabled')
- path=MEDIA90_ROUTES[row['type']][operation]
+ path=MEDIA90_ROUTES[row['type']][operation] if operation!='calendar' else media90_calendar_path(row)
  headers={'Accept':'application/json'}
  if row['type']=='plex':headers['X-Plex-Token']=row['token']
  elif row['type']=='jellyfin':headers['X-Emby-Token']=row['token']
@@ -1134,6 +1134,22 @@ def media90_library(row):
  if not isinstance(queue,dict):raise ValueError('Invalid queue')
  return {'library':len(rows),'monitored':sum(x.get('monitored') is True for x in rows),'missing':missing,'queue':max(0,int(queue.get('totalRecords',0)))}
 
+
+def media90_calendar_path(row):
+ import datetime
+ from urllib.parse import urlencode
+ if row['type'] not in ('sonarr','radarr'):raise ValueError('Unsupported calendar')
+ today=datetime.datetime.now(datetime.timezone.utc).date()
+ return '/api/v3/calendar?'+urlencode({'start':today.isoformat(),'end':(today+datetime.timedelta(days=7)).isoformat()})
+def media90_calendar(row):
+ data=media90_get(row,'calendar')
+ if not isinstance(data,list):raise ValueError('Invalid calendar')
+ return [{'title':str(x.get('title',''))[:160],'date':str(x.get('airDateUtc') or x.get('digitalRelease') or x.get('physicalRelease') or x.get('inCinemas') or '')[:40]} for x in data[:100] if isinstance(x,dict)]
+def media90_indexers(row):
+ data=media90_get(row,'indexers')
+ if not isinstance(data,list):raise ValueError('Invalid indexers')
+ return {'total':len(data),'enabled':sum(x.get('enable') is True for x in data if isinstance(x,dict))}
+
 def media90_probe(row):
  start=time.monotonic()
  result={'id':row['id'],'state':'disabled'}
@@ -1144,7 +1160,10 @@ def media90_probe(row):
   if not isinstance(data,dict):raise ValueError('Invalid response')
   result.update(state='ok',version=str(data.get('version',data.get('Version','')))[:40])
   if row['type'] in ('sonarr','radarr'):
-   try:result['media']=media90_library(row)
+   try:result['media']=media90_library(row);result['calendar']=media90_calendar(row)
+   except Exception as ex:result['media_error']=type(ex).__name__
+  if row['type']=='prowlarr':
+   try:result['indexers']=media90_indexers(row)
    except Exception as ex:result['media_error']=type(ex).__name__
  except Exception as ex:result.update(state='error',error=type(ex).__name__)
  result['ms']=round((time.monotonic()-start)*1000)
