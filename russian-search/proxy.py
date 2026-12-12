@@ -47,7 +47,7 @@ def store_aliases(c,key,data):
  c.execute('INSERT OR REPLACE INTO aliases VALUES(?,?)',(key,json.dumps(aliases_from(data))))
 def variants(q,title):
  title=title or ''
- key=movie_id(q) if is_movie(q) else q.get('tvdbid','')
+ key=q.get('tmdbid','') if is_movie(q) else q.get('tvdbid','')
  if not key and not is_movie(q) and SK:
   matches=[r for r in series_rows() if norm(r.get('title',''))==norm(q.get('q',''))]
   if len(matches)==1:key=str(matches[0].get('tvdbId',''))
@@ -119,8 +119,8 @@ def movie_id(q):
  return None
 
 def resolve_movie(q,cfg=None):
- if not TK:return None
  tid=movie_id(q)
+ if tid:q['tmdbid']=tid
  if not tid or not re.fullmatch(r'[1-9][0-9]{0,11}',tid):return None
  key='movie:'+tid
  with closing(database()) as c,c:
@@ -129,6 +129,7 @@ def resolve_movie(q,cfg=None):
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(key,)).fetchone()
   if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1);return row[0] or None
+  if not TK:return None
   bump(cache_misses=1)
   data=json.loads(fetch('https://api.themoviedb.org/3/movie/'+tid+'?language=ru-RU&append_to_response=alternative_titles',{'Authorization':'Bearer '+TK}))
   title=data.get('title','')
@@ -144,7 +145,6 @@ def is_movie(q):
 
 def resolve(q,cfg=None):
  if is_movie(q):return resolve_movie(q,cfg)
- if not TK: return None
  with closing(sqlite3.connect(DB)) as c, c:
   c.execute('CREATE TABLE IF NOT EXISTS titles (id TEXT PRIMARY KEY, title TEXT, ts REAL)')
   vid=q.get('tvdbid',''); term=q.get('q','')
@@ -154,6 +154,7 @@ def resolve(q,cfg=None):
    if len(matches)!=1: return None
    vid=str(matches[0].get('tvdbId',''))
   if not vid.isdigit(): return None
+  q['tvdbid']=vid
   c.execute('CREATE TABLE IF NOT EXISTS overrides(id TEXT PRIMARY KEY,title TEXT)')
   manual=c.execute('SELECT title FROM overrides WHERE id=?',(vid,)).fetchone()
   if manual:return manual[0]
@@ -161,6 +162,7 @@ def resolve(q,cfg=None):
   if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1); log.info('Title cache hit'); return row[0] or None
   bump(cache_misses=1); log.info('Title cache miss')
+  if not TK:return None
   headers={'Authorization':'Bearer '+TK}
   found=json.loads(fetch('https://api.themoviedb.org/3/find/'+vid+'?external_source=tvdb_id',headers)).get('tv_results',[])
   if len(found)!=1: return None
@@ -273,11 +275,14 @@ class Handler(BaseHTTPRequestHandler):
     try:
      cfg=settings()
      with ThreadPoolExecutor(max_workers=1) as pool:
-      pending=pool.submit(upstream,idx,q)
-      try:title=resolve(q,cfg) if cfg['translation'] else None
+      pending=pool.submit(upstream,idx,dict(q))
+      try:
+       lookup=dict(q)
+       try:title=resolve(lookup,cfg) if cfg['translation'] else None
+       except Exception as e:log.warning('Title lookup failed: %s',type(e).__name__)
       finally:original=pending.result()
      n=count(original); bump(original_results=n)
-     for variant in variants(q,title) if cfg['translation'] else []:
+     for variant in variants(lookup,title) if cfg['translation'] else []:
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=variant
       if is_movie(q) and not q.get('year'):
        year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?$',q.get('q',''))
