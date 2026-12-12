@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.5'
+UPDATER_VERSION='8.6'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status','history86.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -653,7 +653,50 @@ def diag83_tick(now=None,force=False):
   result['error']=type(ex).__name__
   if getattr(ex,'code',None) in (401,403,404,429,500,502,503,504):result['http']=ex.code
  diag83_publish(d,result)
+ history86_record(result)
 
+
+
+def history86_db():
+ import sqlite3
+ p=S/'diagnostics86.sqlite'
+ db=sqlite3.connect(p,timeout=5)
+ p.chmod(0o600)
+ db.execute('CREATE TABLE IF NOT EXISTS samples(t REAL, name TEXT, state TEXT, ms INTEGER, http INTEGER, PRIMARY KEY(t,name))')
+ db.execute('CREATE TABLE IF NOT EXISTS events(t REAL PRIMARY KEY, event TEXT)')
+ return db
+def history86_record(result):
+ try:
+  with history86_db() as db:
+   t=float(result['checked'])
+   for r in result.get('chain',[])[:20]:
+    db.execute('INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?)',(t,str(r['name'])[:180],r['state'],r.get('ms'),r.get('http')))
+ except Exception:pass
+def history86_event(t,event):
+ try:
+  with history86_db() as db:db.execute('INSERT OR REPLACE INTO events VALUES(?,?)',(t,event))
+ except Exception:pass
+def history86_publish(now=None):
+ now=time.time() if now is None else now
+ with history86_db() as db:
+  db.execute('DELETE FROM samples WHERE t<?',(now-30*86400,))
+  db.execute('DELETE FROM events WHERE t<?',(now-30*86400,))
+  periods={}
+  for days in (1,7,30):
+   since=now-days*86400
+   rows=db.execute("SELECT name,count(*),sum(state='ok'),sum(state='error'),avg(CASE WHEN state='ok' THEN ms END) FROM samples WHERE t>=? GROUP BY name ORDER BY name LIMIT 100",(since,)).fetchall()
+   bucket=3600 if days==1 else 86400
+   points=db.execute("SELECT CAST(t/? AS INTEGER)*?,name,count(*),sum(state='ok'),sum(state='error'),avg(CASE WHEN state='ok' THEN ms END) FROM samples WHERE t>=? GROUP BY 1,2 ORDER BY 1,2 LIMIT 4000",(bucket,bucket,since)).fetchall()
+   events=db.execute('SELECT t,event FROM events WHERE t>=? ORDER BY t DESC LIMIT 200',(since,)).fetchall()
+   counts=dict(db.execute('SELECT event,count(*) FROM events WHERE t>=? GROUP BY event',(since,)).fetchall())
+   periods[str(days)]={'services':[dict(name=n,total=a,ok=b,errors=c,availability=round(100*b/(b+c),2) if b+c else None,ms=round(m,1) if m is not None else None) for n,a,b,c,m in rows],'points':points,'events':events,'counts':counts}
+ atomic(R/'history86.status',json.dumps(dict(t=now,periods=periods),ensure_ascii=False).encode())
+def history86_tick():
+ try:
+  p=R/'history86.status'
+  if p.exists() and time.time()-p.stat().st_mtime<300:return
+  history86_publish()
+ except Exception:pass
 
 def recovery85_config():
  try:
@@ -716,6 +759,7 @@ def recovery85_tick(now=None):
     except Exception:d['event']='restart_failed'
    else:d['failures']=0;d['event']=confirmed
  recovery85_save(d)
+ if d['event']!=previous:history86_event(now,d['event'])
  if d['event'] in ('restarted','restart_failed','rate_limited') and d['event']!=previous:recovery85_notify(d['event'])
  elif d['event']=='ok' and previous in ('failed','restarted','restart_failed','rate_limited'):recovery85_notify('health restored')
 
@@ -761,7 +805,7 @@ def main():
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
-  try:srp60();srp_auto64();sync72_tick();diag83_tick();recovery85_tick()
+  try:srp60();srp_auto64();sync72_tick();diag83_tick();recovery85_tick();history86_tick()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
   if not q.exists():
