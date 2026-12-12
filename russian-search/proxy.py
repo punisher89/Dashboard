@@ -1,0 +1,176 @@
+from contextlib import closing
+import logging,threading
+import os,json,re,time,sqlite3,hmac,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from threading import BoundedSemaphore
+from concurrent.futures import ThreadPoolExecutor
+P=os.environ.get('PROWLARR_URL','http://192.168.1.94:9696').rstrip('/')
+S=os.environ.get('SONARR_URL','http://192.168.1.94:8989').rstrip('/')
+PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.environ.get('TMDB_TOKEN',''); KEY=os.environ.get('PROXY_KEY','')
+DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
+slots=BoundedSemaphore(4)
+VERSION='1.2'
+logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
+log=logging.getLogger('russian-search')
+lock=threading.Lock()
+stats=dict(searches=0,cache_hits=0,cache_misses=0,translations=0,errors=0,original_results=0,russian_results=0,returned_results=0)
+def bump(**values):
+ with lock:
+  for k,v in values.items(): stats[k]+=v
+def count(b):
+ return len(ET.fromstring(b).findall('./channel/item'))
+def status():
+ with lock: return dict(stats,version=VERSION,tmdb_proxy=bool(os.getenv('TMDB_PROXY','http://192.168.1.94:9000')))
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*a,**k): return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+tmdb_proxy=os.getenv('TMDB_PROXY','http://192.168.1.94:9000').strip()
+tmdb_opener=urllib.request.build_opener(urllib.request.ProxyHandler({'https':tmdb_proxy} if tmdb_proxy else {}),NoRedirect())
+def fetch(url,headers=None):
+ active=tmdb_opener if urllib.parse.urlsplit(url).hostname=='api.themoviedb.org' else opener
+ with active.open(urllib.request.Request(url,headers=headers or {}),timeout=15) as r:
+  b=r.read(8*1024*1024+1)
+  if len(b)>8*1024*1024: raise ValueError('response too large')
+  return b
+
+def norm(s): return ''.join(c for c in s.casefold() if c.isalnum())
+def resolve(q):
+ if not TK: return None
+ with closing(sqlite3.connect(DB)) as c, c:
+  c.execute('CREATE TABLE IF NOT EXISTS titles (id TEXT PRIMARY KEY, title TEXT, ts REAL)')
+  vid=q.get('tvdbid',''); term=q.get('q','')
+  if not vid:
+   rows=json.loads(fetch(S+'/api/v3/series',{'X-Api-Key':SK}))
+   matches=[r for r in rows if norm(r.get('title',''))==norm(term) or (q.get('imdbid') and str(r.get('imdbId','')).removeprefix('tt').lstrip('0')==q['imdbid'].removeprefix('tt').lstrip('0'))]
+   if len(matches)!=1: return None
+   vid=str(matches[0].get('tvdbId',''))
+  if not vid.isdigit(): return None
+  c.execute('CREATE TABLE IF NOT EXISTS overrides(id TEXT PRIMARY KEY,title TEXT)')
+  manual=c.execute('SELECT title FROM overrides WHERE id=?',(vid,)).fetchone()
+  if manual:return manual[0]
+  row=c.execute('SELECT title,ts FROM titles WHERE id=?',(vid,)).fetchone()
+  if row and time.time()-row[1]<604800:
+   bump(cache_hits=1); log.info('Cache hit TVDB=%s',vid); return row[0] or None
+  bump(cache_misses=1); log.info('Cache miss TVDB=%s',vid)
+  headers={'Authorization':'Bearer '+TK}
+  found=json.loads(fetch('https://api.themoviedb.org/3/find/'+vid+'?external_source=tvdb_id',headers)).get('tv_results',[])
+  if len(found)!=1: return None
+  data=json.loads(fetch('https://api.themoviedb.org/3/tv/'+str(int(found[0]['id']))+'?language=ru-RU',headers))
+  title=data.get('name',''); title=title if re.search('[А-Яа-яЁё]',title) else ''
+  c.execute('INSERT OR REPLACE INTO titles VALUES (?,?,?)',(vid,title,time.time()))
+  return title or None
+
+def upstream(idx,q):
+ return fetch(P+'/'+idx+'/api?'+urllib.parse.urlencode(dict(q,apikey=PK)))
+def merge(a,b,limit):
+ x=ET.fromstring(a); y=ET.fromstring(b); ch=x.find('channel'); other=y.find('channel')
+ if ch is None or other is None: return a
+ seen=set()
+ for item in list(ch.findall('item'))+list(other.findall('item')):
+  key=item.findtext('guid') or item.findtext('link') or item.findtext('title')
+  if key in seen or len(seen)>=limit:
+   if item in list(ch): ch.remove(item)
+   continue
+  seen.add(key)
+  if item not in list(ch): ch.append(item)
+ for e in ch.findall('{http://www.newznab.com/DTD/2010/feeds/attributes/}response')+ch.findall('{'+NS+'}response'): e.set('total',str(len(seen)))
+ return ET.tostring(x,encoding='utf-8',xml_declaration=True)
+def database():
+ c=sqlite3.connect(DB,timeout=10)
+ c.execute('CREATE TABLE IF NOT EXISTS titles(id TEXT PRIMARY KEY,title TEXT,ts REAL)')
+ c.execute('CREATE TABLE IF NOT EXISTS overrides(id TEXT PRIMARY KEY,title TEXT)')
+ c.execute('CREATE TABLE IF NOT EXISTS searches(t REAL,idx TEXT,q TEXT,ru TEXT,original INTEGER,russian INTEGER,ms INTEGER,error TEXT)')
+ return c
+
+def record(idx,q,ru,n,rn,start,error):
+ try:
+  with closing(database()) as c,c:
+   c.execute('INSERT INTO searches VALUES(?,?,?,?,?,?,?,?)',(time.time(),idx,q[:200],ru[:200],n,rn,round((time.monotonic()-start)*1000),error))
+   c.execute('DELETE FROM searches WHERE rowid NOT IN (SELECT rowid FROM searches ORDER BY rowid DESC LIMIT 1000)')
+ except sqlite3.Error:log.warning('History write failed')
+
+def admin(d):
+ a=d.get('action')
+ if a=='overview':
+  with closing(database()) as c,c:
+   return {'version':VERSION,'history':c.execute('SELECT * FROM searches ORDER BY rowid DESC LIMIT 50').fetchall(),'indexers':c.execute('SELECT idx,count(*),sum(error!=\'\'),round(avg(ms)),sum(original),sum(russian) FROM searches GROUP BY idx').fetchall(),'cache':c.execute('SELECT * FROM titles ORDER BY ts DESC LIMIT 200').fetchall(),'overrides':c.execute('SELECT * FROM overrides ORDER BY id LIMIT 200').fetchall()}
+ if a in ('delete','override','remove_override','refresh'):
+  vid=str(d.get('id',''))
+  if not re.fullmatch('[0-9]{1,12}',vid):raise ValueError('TVDB ID')
+  with closing(database()) as c,c:
+   if a in ('delete','refresh'):c.execute('DELETE FROM titles WHERE id=?',(vid,))
+   elif a=='remove_override':c.execute('DELETE FROM overrides WHERE id=?',(vid,))
+   else:
+    title=d.get('title','').strip()
+    if not 0<len(title)<=200 or not re.search('[А-Яа-яЁё]',title):raise ValueError('Russian title')
+    c.execute('INSERT OR REPLACE INTO overrides VALUES (?,?)',(vid,title))
+  return {'title':resolve({'tvdbid':vid})} if a=='refresh' else {'ok':True}
+ if a=='compare':
+  idx=str(d.get('id','')); q=d.get('title','').strip(); season=str(d.get('season','')).strip()
+  if not re.fullmatch('[0-9]{1,12}',idx) or not 0<len(q)<=200 or (season and not re.fullmatch('[0-9]{1,3}',season)):raise ValueError('Invalid search')
+  start=time.monotonic();ru='';n=rn=0;error=''
+  try:
+   params={'t':'tvsearch','q':q,'limit':'100'}
+   if season:params['season']=season
+   n=count(upstream(idx,params));ru=resolve({'q':q}) or ''
+   if ru and norm(ru)!=norm(q):rn=count(upstream(idx,dict(params,q=ru)))
+   return {'original':n,'russian':rn,'title':ru,'ms':round((time.monotonic()-start)*1000)}
+  except Exception as e:error=type(e).__name__;raise
+  finally:record(idx,q,ru,n,rn,start,error)
+ raise ValueError('Invalid action')
+
+class Handler(BaseHTTPRequestHandler):
+ def log_message(self,*a): pass
+ def reply(self,status,b,kind='text/plain'):
+  self.send_response(status); self.send_header('Content-Type',kind); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b)
+ def do_POST(self):
+  if self.path!='/admin' or not KEY or not hmac.compare_digest(self.headers.get('X-Api-Key',''),KEY):return self.reply(403,b'Forbidden')
+  if not slots.acquire(False):return self.reply(503,b'Busy')
+  try:
+   n=int(self.headers.get('Content-Length',0))
+   if not 0<n<=4096:raise ValueError()
+   result=admin(json.loads(self.rfile.read(n)))
+   self.reply(200,json.dumps(result).encode(),'application/json')
+  except Exception as e:self.reply(400,json.dumps({'error':type(e).__name__}).encode(),'application/json')
+  finally:slots.release()
+ def do_GET(self):
+  u=urllib.parse.urlsplit(self.path)
+  if u.path=='/health': return self.reply(200,b'ok')
+  q=dict(urllib.parse.parse_qsl(u.query)); m=re.fullmatch(r'/([0-9]+)/api',u.path)
+  if not KEY or not hmac.compare_digest(q.pop('apikey',''),KEY): return self.reply(403,b'Forbidden')
+  if u.path=='/stats': return self.reply(200,json.dumps(status()).encode(),'application/json')
+  if not m: return self.reply(404,b'Not found')
+  if not slots.acquire(False): return self.reply(503,b'Busy')
+  try:
+   idx=m[1]; start=time.monotonic(); original=upstream(idx,q)
+   if q.get('t') in ('tvsearch','search') and (q.get('q') or q.get('tvdbid') or q.get('imdbid')) and q.get('offset','0')=='0':
+    n=rn=0;title=None;error=''
+    bump(searches=1)
+    log.info('Search indexer=%s q=%r season=%r episode=%r',idx,q.get('q',''),q.get('season'),q.get('ep'))
+    try:
+     n=count(original); bump(original_results=n)
+     title=resolve(q)
+     if title and norm(title)!=norm(q.get('q','')):
+      translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
+      log.info('Russian query indexer=%s q=%r',idx,title)
+      russian=upstream(idx,translated); rn=count(russian)
+      original=merge(original,russian,min(500,max(1,int(q.get('limit','100')))))
+      bump(translations=1,russian_results=rn)
+      log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
+     else: log.info('Results original=%s; no distinct translation',n)
+    except Exception as e:
+     error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
+    record(idx,q.get('q',''),title or '',n,rn,start,error)
+    try: bump(returned_results=count(original))
+    except ET.ParseError: pass
+   self.reply(200,original,'application/xml')
+  except urllib.error.HTTPError as e:
+   bump(errors=1); log.warning('Upstream HTTP %s',e.code); self.reply(e.code,b'Upstream HTTP error')
+  except Exception as e:
+   bump(errors=1); log.warning('Upstream failure: %s',type(e).__name__); self.reply(502,b'Upstream unavailable')
+  finally: slots.release()
+if __name__=='__main__':
+ if not all((PK,SK,TK,KEY)): raise SystemExit('Configure all four keys')
+ log.info('Russian Search Proxy %s started; TMDB proxy=%s',VERSION,bool(tmdb_proxy))
+ ThreadingHTTPServer(('0.0.0.0',8090),Handler).serve_forever()

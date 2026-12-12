@@ -1,0 +1,15 @@
+import unittest,tempfile,json,os
+from unittest.mock import patch
+import proxy
+class Tests(unittest.TestCase):
+ def test_merge(self):
+  a=b'<rss><channel><item><guid>1</guid></item></channel></rss>';b=b'<rss><channel><item><guid>1</guid></item><item><guid>2</guid></item></channel></rss>'
+  self.assertEqual(proxy.count(proxy.merge(a,b,100)),2)
+ def test_cache(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'TK','test'),patch.object(proxy,'fetch',side_effect=[json.dumps({'tv_results':[{'id':1}]}).encode(),json.dumps({'name':'Чернобыль'}).encode()]) as f:
+   self.assertEqual(proxy.resolve({'tvdbid':'123'}),'Чернобыль');self.assertEqual(proxy.resolve({'tvdbid':'123'}),'Чернобыль');self.assertEqual(f.call_count,2)
+ def test_route(self):
+  with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
+   for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
+   proxy.fetch('https://api.themoviedb.org/3/configuration');proxy.fetch('http://192.168.1.94:8989/api/v3/series');self.assertEqual(t.open.call_count,1);self.assertEqual(l.open.call_count,1)
+if __name__=='__main__': unittest.main()
