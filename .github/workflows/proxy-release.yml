@@ -2,7 +2,7 @@ name: Russian Search Proxy release
 on:
   push:
     branches: [main]
-    paths: ['russian-search/VERSION', '.github/workflows/proxy-release.yml']
+    paths: ['russian-search/VERSION', 'russian-search/proxy.py', 'russian-search/test_proxy.py', '.github/workflows/proxy-release.yml']
   workflow_dispatch:
 permissions:
   contents: write
