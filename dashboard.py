@@ -498,6 +498,9 @@ def ci65_status():
 
 class Handler60(Handler51):
  def do_GET(self):
+  if urlsplit(self.path).path=='/api/history86':
+   if not self.gate():return
+   return self.reply(update_status54('history86.status'))
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
   return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status'),sync=update_status54('sync71.status'),sync_auto=update_status54('sync72.status'),config=update_status54('config81.status'),diagnostics=update_status54('diag83.status'),recovery=update_status54('recovery85.status')))
