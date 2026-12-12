@@ -401,14 +401,14 @@ def api(base,key,path,body=None):
   return json.loads(raw) if raw else {}
 def field(row,name):
  return next((f.get('value') for f in row.get('fields',[]) if f.get('name')==name),None)
-def sync(call,base,key,selected=None):
+def sync(call,base,key,selected=None,target='sonarr'):
  from urllib.parse import urlsplit
  def normalized(url):
   p=urlsplit(str(url or ''))
   return (p.scheme.lower(),p.netloc.lower(),p.path.rstrip('/'))
- existing=call('sonarr','/api/v3/indexer')
+ existing=call(target,'/api/v3/indexer')
  sources=call('prowlarr','/api/v1/indexer')
- schema=next((x for x in call('sonarr','/api/v3/indexer/schema') if x.get('implementation')=='Torznab'),None)
+ schema=next((x for x in call(target,'/api/v3/indexer/schema') if x.get('implementation')=='Torznab'),None)
  if not schema:raise ValueError('Torznab schema unavailable')
  rows=[]
  attempted=0
@@ -416,7 +416,7 @@ def sync(call,base,key,selected=None):
   idx=src.get('id')
   if type(idx) is not int or idx<=0 or not src.get('enable') or str(src.get('protocol','')).lower()!='torrent':continue
   caps=src.get('capabilities') or {}
-  categories=[x['id'] for x in caps.get('categories',[]) if isinstance(x,dict) and type(x.get('id')) is int and 5000<=x['id']<6000]
+  categories=[x['id'] for x in caps.get('categories',[]) if isinstance(x,dict) and type(x.get('id')) is int and (2000<=x['id']<3000 if target=='radarr' else 5000<=x['id']<6000)]
   if not categories:continue
   url=base.rstrip('/')+'/'+str(idx)
   name='Russian Search - '+str(src.get('name',idx))[:140]
@@ -435,7 +435,7 @@ def sync(call,base,key,selected=None):
   for f in obj['fields']:
    if f.get('name') in values:f['value']=values[f['name']]
   try:
-   call('sonarr','/api/v3/indexer',obj)
+   call(target,'/api/v3/indexer',obj)
    row['state']='created';existing.append(obj)
   except urllib.error.HTTPError as ex:row['state']='http_'+str(ex.code)
   except Exception:row['state']='failed'
@@ -444,9 +444,9 @@ if __name__=='__main__':
  try:
   d=json.loads(sys.argv[1])
   def call(service,path,body=None):
-   prefix='SONARR' if service=='sonarr' else 'PROWLARR'
+   prefix={'sonarr':'SONARR','radarr':'RADARR','prowlarr':'PROWLARR'}[service]
    return api(os.environ[prefix+'_URL'],os.environ[prefix+'_KEY'],path,body)
-  print(json.dumps({'rows':sync(call,d['base'],os.environ['PROXY_KEY'],d.get('ids'))}))
+  print(json.dumps({'rows':sync(call,d['base'],os.environ['PROXY_KEY'],d.get('ids'),d.get('target','sonarr'))}))
  except Exception as ex:print(json.dumps({'error':type(ex).__name__}))
 """
 def sync71(d):
@@ -459,6 +459,8 @@ def sync71(d):
   binding=next(x for x in ports if ipaddress.ip_address(x['HostIp']).version==4 and not ipaddress.ip_address(x['HostIp']).is_unspecified)
   base='http://'+str(ipaddress.ip_address(binding['HostIp']))+':'+str(int(binding['HostPort']))
   payload={'base':base}
+  if d.get('target','sonarr') not in ('sonarr','radarr'):raise ValueError()
+  if d.get('target')=='radarr':payload['target']='radarr'
   if d.get('operation')=='apply':
    ids=d.get('ids')
    if not isinstance(ids,list) or not 1<=len(ids)<=20 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
