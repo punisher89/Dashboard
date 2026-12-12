@@ -3,18 +3,29 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to package
+        required: true
+        type: string
 permissions:
   contents: write
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
       - name: Validate and package
         shell: bash
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
           python3 -m py_compile dashboard.py updater.py github_updates.py
           sh -n install-updater.sh
@@ -28,5 +39,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="vless-dashboard-${GITHUB_REF_NAME#v}.zip"
-          gh release create "$GITHUB_REF_NAME" "$name" "$name.sha256" --verify-tag --generate-notes
+          name="vless-dashboard-${RELEASE_TAG#v}.zip"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$name" "$name.sha256"
+          else
+            gh release create "$RELEASE_TAG" "$name" "$name.sha256" --verify-tag --generate-notes
+          fi
