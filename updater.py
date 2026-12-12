@@ -2,7 +2,7 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='7.2'
+UPDATER_VERSION='7.3'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status') else 0o600)
@@ -335,7 +335,7 @@ def sync71(d):
    ids=d.get('ids')
    if not isinstance(ids,list) or not 1<=len(ids)<=20 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
    payload['ids']=ids
-  elif d.get('operation')=='auto':payload['ids']='all'
+  elif d.get('operation')=='auto':payload['ids']=d.get('ids',[])
   elif d.get('operation')!='preview':raise ValueError()
   raw=subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',SYNC71_CODE,json.dumps(payload)],timeout=300,text=True,stderr=subprocess.DEVNULL)
   result.update(json.loads(raw))
@@ -349,8 +349,8 @@ def sync72_config():
  try:
   d=json.loads((S/'sync72.json').read_text())
   if d.get('interval') not in (900,1800,3600,21600,86400):raise ValueError()
-  return {'enabled':d.get('enabled') is True,'interval':d['interval'],'last':float(d.get('last',0))}
- except (OSError,ValueError,TypeError):return {'enabled':False,'interval':3600,'last':0}
+  return {'enabled':d.get('enabled') is True and bool(d.get('ids')),'interval':d['interval'],'last':float(d.get('last',0)),'ids':[i for i in d.get('ids',[]) if type(i) is int and i>0][:200]}
+ except (OSError,ValueError,TypeError):return {'enabled':False,'interval':3600,'last':0,'ids':[]}
 def sync72_save(d):
  atomic(S/'sync72.json',json.dumps(d).encode())
 def sync72_status(d,result=None):
@@ -364,7 +364,9 @@ def sync72_control(req):
  if op=='off':d['enabled']=False
  elif op=='on':
   if req.get('interval') not in (900,1800,3600,21600,86400):raise ValueError()
-  d.update(enabled=True,interval=req['interval'],last=0)
+  ids=req.get('ids')
+  if not isinstance(ids,list) or not 1<=len(ids)<=200 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
+  d.update(enabled=True,interval=req['interval'],last=0,ids=sorted(set(ids)))
  elif op=='now':
   if not d['enabled']:raise ValueError()
   d['last']=0
@@ -373,10 +375,10 @@ def sync72_control(req):
 def sync72_tick(now=None):
  now=time.time() if now is None else now
  d=sync72_config()
- if not d['enabled'] or (0<=now-d['last']<d['interval']):return
+ if not d['enabled'] or not d['ids'] or (0<=now-d['last']<d['interval']):return
  # Persist attempt before network I/O; no rapid retries after failure.
  d['last']=now;sync72_save(d)
- result=sync71({'operation':'auto'})
+ result=sync71({'operation':'auto','ids':d['ids']})
  rows=result.get('rows',[])
  summary={'t':result['t'],'found':len(rows),'created':sum(r['state']=='created' for r in rows),'connected':sum(r['state']=='connected' for r in rows),'conflicts':sum(r['state']=='conflict' for r in rows),'pending':sum(r['state']=='ready' for r in rows),'failed':sum(r['state'] not in ('created','connected','conflict','ready') for r in rows),'error':result.get('error'),'rows':rows}
  sync72_status(d,summary)
