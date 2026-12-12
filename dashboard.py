@@ -617,7 +617,7 @@ class Handler60(Handler51):
     if not isinstance(title,str) or not 0<len(title.strip())<=200 or any(ord(c)<32 or ord(c)==127 for c in title):raise ValueError()
     req['title']=title.strip()
    if d['action']=='srp_admin':
-    if d.get('operation') not in ('overview','compare','delete','refresh','override','remove_override','logs','settings','save_settings'):raise ValueError()
+    if d.get('operation') not in ('overview','compare','delete','refresh','override','remove_override','logs','settings','save_settings','indexer_settings','save_indexer_settings','analytics'):raise ValueError()
     req['operation']=d['operation']
     if req['operation']=='save_settings':
      if type(d.get('translation')) is not bool or type(d.get('cache_hours')) is not int or not 1<=d['cache_hours']<=720 or type(d.get('result_limit')) is not int or not 10<=d['result_limit']<=500:raise ValueError()
@@ -629,6 +629,9 @@ class Handler60(Handler51):
       if key in d:
        if type(d[key]) is not int or not lo<=d[key]<=hi:raise ValueError()
        req[key]=d[key]
+    if req['operation']=='save_indexer_settings':
+     if d.get('strategy') not in ('inherit','original','fallback','combined','russian'):raise ValueError()
+     req['strategy']=d['strategy']
     for k in ('id','title','season'):
      if k in d:
       if not isinstance(d[k],str) or len(d[k])>200:raise ValueError()
