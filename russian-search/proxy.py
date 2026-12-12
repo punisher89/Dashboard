@@ -352,8 +352,9 @@ class Handler(BaseHTTPRequestHandler):
       log.info('Russian query indexer=%s',idx)
       before=count(original)
       russian=upstream(idx,translated); rn+=count(russian)
-      if cfg['strategy']=='russian' and count(russian)>0:original=russian
-      original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
+      if cfg['strategy']=='russian':
+       if count(russian)>0:original=russian
+      else:original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
       bump(translations=1,russian_results=count(russian))
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
       if cfg['strategy']=='russian' and count(russian)>0:break
