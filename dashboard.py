@@ -447,7 +447,7 @@ class Handler51(HandlerPlus):
    n=int(self.headers.get('Content-Length',0))
    if not 0<n<=1024:raise ValueError()
    d=json.loads(self.rfile.read(n))
-   if d.get('action') not in ('install','rollback','github_check','github_download') or d.get('confirm') is not True:raise ValueError()
+   if d.get('action') not in ('install','rollback','github_check','github_download','update_now','auto_on','auto_off') or d.get('confirm') is not True:raise ValueError()
    atomic50('update51.request',{'action':d['action'],'t':time.time()});return self.reply({'message':'Запрос поставлен в очередь'})
   except Exception:return self.reply({'error':'Invalid request'},400)
 
