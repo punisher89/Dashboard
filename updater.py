@@ -2,7 +2,7 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.7.1'
+UPDATER_VERSION='8.7.2'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status','history86.status') else 0o600)
@@ -213,20 +213,104 @@ def srp_health(expected):
   except Exception:pass
   time.sleep(2)
  raise RuntimeError('Proxy health check failed')
+def backup_keys87():
+ key,cert=S/'backup87.key',S/'backup87.crt'
+ if not any(os.path.lexists(p) for p in (key,cert,S/'backup87.enabled')):return None
+ for path,mask in ((key,0o077),(cert,0o022)):
+  st=path.lstat()
+  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&mask:
+   raise ValueError('Unsafe backup credentials')
+ return key,cert
+
+def cms87(source,dest,decrypt=False):
+ key,cert=backup_keys87() or (None,None)
+ if not key:raise ValueError('Encryption is not configured')
+ args=(['-decrypt','-inform','DER','-recip',str(cert),'-inkey',str(key),'-passin','pass:']
+       if decrypt else ['-encrypt','-aes-256-gcm','-outform','DER','-stream',str(cert)])
+ subprocess.run(['openssl','cms','-binary',*args],stdin=source,stdout=dest,
+                stderr=subprocess.DEVNULL,check=True,timeout=120)
+ dest.flush()
+ os.fsync(dest.fileno())
+ dest.seek(0)
+
+def digest87(stream):
+ h=hashlib.sha256()
+ stream.seek(0)
+ for block in iter(lambda:stream.read(65536),b''):h.update(block)
+ return h.digest()
+
+def encrypt87(source,path):
+ # Publish only after authenticated decryption and comparison with the source.
+ with tempfile.TemporaryDirectory(dir=S) as td:
+  encrypted=pathlib.Path(td)/'encrypted'
+  with encrypted.open('w+b') as out,tempfile.TemporaryFile(dir=S) as check:
+   os.fchmod(out.fileno(),0o600)
+   cms87(source,out)
+   cms87(out,check,True)
+   if digest87(source)!=digest87(check):raise ValueError('Backup verification failed')
+  os.replace(encrypted,path)
+  sync_dir(path.parent)
+
 def secret87_backup(p,data):
- # Optional host-managed encryption key; never passed in command arguments.
- key=S/'backup87.key'
- if not key.exists():
+ if not backup_keys87():
   atomic(p,data)
   return
- st=key.lstat()
- if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o077:raise ValueError('Unsafe backup key')
- # CMS provides authenticated encryption with an AES-GCM content key.
- cert=S/'backup87.crt'
- if not cert.is_file() or cert.is_symlink():raise ValueError('Missing backup certificate')
- encrypted=subprocess.run(['openssl','cms','-encrypt','-binary','-aes-256-gcm','-outform','DER',str(cert)],input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=20).stdout
- atomic(p.with_name(p.name+'.cms'),encrypted)
+ with tempfile.TemporaryFile(dir=S) as src:
+  src.write(data);src.seek(0)
+  encrypt87(src,p.with_name(p.name+'.cms'))
  p.unlink(missing_ok=True)
+ sync_dir(p.parent)
+
+def backup_command87(args):
+ if args==['backup-init']:
+  if backup_keys87():raise ValueError('Keys already exist')
+  with tempfile.TemporaryDirectory(dir=S) as td:
+   key,crt=[pathlib.Path(td)/('backup87.'+ext) for ext in ('key','crt')]
+   subprocess.run(['openssl','req','-x509','-newkey','rsa:3072','-nodes','-days','3650',
+                   '-subj','/CN=Dashboard backup','-keyout',str(key),'-out',str(crt)],
+                  check=True,timeout=90,stderr=subprocess.DEVNULL)
+   atomic(S/key.name,key.read_bytes())
+   atomic(S/crt.name,crt.read_bytes())
+  args=['backup-check']
+ if not backup_keys87():raise ValueError('Missing backup credentials')
+ if args==['backup-check']:
+  with tempfile.TemporaryDirectory(dir=S) as td:
+   secret87_backup(pathlib.Path(td)/'test',os.urandom(64))
+  atomic(S/'backup87.enabled',b'1')
+ elif args==['backup-migrate']:
+  paths=[S/'srp-env.previous',S/'srp-rotation.previous']
+  for folder in ('previous','candidate'):
+   base=S/'srp'/folder
+   if base.is_symlink() or base.parent.is_symlink():raise ValueError('Unsafe backup directory')
+   paths.extend(base/n for n in ('.env','compose.yaml','Dockerfile','cache.db'))
+  for path in paths:
+   if not os.path.lexists(path):continue
+   target=path.with_name(path.name+'.cms')
+   if os.path.lexists(target) or not stat.S_ISREG(path.lstat().st_mode):raise ValueError('Backup conflict')
+   with path.open('rb') as src:encrypt87(src,target)
+   path.unlink()
+   sync_dir(path.parent)
+ elif len(args)==2 and args[0] in ('backup-open','backup-seal'):
+  # Always stage privately. Never extract archives or overwrite live files.
+  path=pathlib.Path(args[1])
+  if not stat.S_ISREG(path.lstat().st_mode):raise ValueError('Invalid source')
+  folder=pathlib.Path(tempfile.mkdtemp(prefix='restore-',dir=S))
+  try:
+   with path.open('rb') as src:
+    if args[0]=='backup-seal':encrypt87(src,folder/'backup.cms')
+    else:
+     with tempfile.TemporaryFile(dir=S) as tmp:
+      cms87(src,tmp,True)
+      with (folder/'verified').open('xb') as out:
+       os.fchmod(out.fileno(),0o600)
+       shutil.copyfileobj(tmp,out)
+       out.flush();os.fsync(out.fileno())
+   sync_dir(folder)
+   print(folder)
+  except Exception:
+   shutil.rmtree(folder)
+   raise
+ else:raise ValueError('Unknown backup command')
 
 def srp_snapshot(dest):
  import sqlite3
@@ -234,13 +318,20 @@ def srp_snapshot(dest):
  for name in ('proxy.py','.env','compose.yaml','Dockerfile'):
   p=SRP_DIR/name
   if p.is_symlink() or not p.is_file():raise ValueError('Invalid proxy file')
-  if name=='.env':secret87_backup(dest/name,p.read_bytes())
+  if name!='proxy.py':secret87_backup(dest/name,p.read_bytes())
   else:atomic(dest/name,p.read_bytes())
  db=SRP_DIR/'data/cache.db'
  if db.is_symlink():raise ValueError('Invalid cache')
  if db.exists():
-  with sqlite3.connect(str(db)) as src,sqlite3.connect(str(dest/'cache.db')) as dst:src.backup(dst)
-  os.chmod(dest/'cache.db',0o600)
+  from contextlib import closing
+  with tempfile.TemporaryDirectory(dir=S) as td:
+   tmp=pathlib.Path(td)/'cache.db'
+   with closing(sqlite3.connect(str(db))) as src,closing(sqlite3.connect(str(tmp))) as dst:src.backup(dst)
+   os.chmod(tmp,0o600)
+   if backup_keys87():
+    with tmp.open('rb') as stream:encrypt87(stream,dest/'cache.db.cms')
+   else:os.replace(tmp,dest/'cache.db')
+   sync_dir(dest)
  image=subprocess.check_output(['docker','inspect','--format','{{.Image}}',SRP_CONTAINER],timeout=10,text=True).strip()
  tag='srp-dashboard-backup:'+image.removeprefix('sha256:')[:24]
  subprocess.run(['docker','tag',image,tag],check=True,timeout=15)
@@ -539,7 +630,7 @@ def config81(d):
    if rotating:
     if any(k in changes and changes[k]!=current.get(k) for k in ('SONARR_URL','SONARR_KEY')):raise ValueError('Rotate separately from Sonarr connection changes')
     targets=rotation82_targets(rotation82_api(current,'/api/v3/indexer'),rotation82_base(),current['PROXY_KEY'])
-    atomic(S/'srp-rotation.previous',json.dumps({'sonarr':{k:current[k] for k in ('SONARR_URL','SONARR_KEY')},'rows':targets,'old_key':current['PROXY_KEY']}).encode())
+    secret87_backup(S/'srp-rotation.previous',json.dumps({'sonarr':{k:current[k] for k in ('SONARR_URL','SONARR_KEY')},'rows':targets,'old_key':current['PROXY_KEY']}).encode())
    secret87_backup(S/'srp-env.previous',old)
    atomic(path,config81_merge(old,changes))
    try:
@@ -905,6 +996,8 @@ def main():
    if not recover87() and sys.argv[1:]==['recover']:raise SystemExit(1)
    return
   if sys.argv[1:]==['recover']:return
+  if sys.argv[1:] and sys.argv[1].startswith('backup-'):
+   backup_command87(sys.argv[1:]);return
   if len(sys.argv)>1 and sys.argv[1]=='stage':
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')

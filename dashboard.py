@@ -66,11 +66,95 @@ def save_profiles(data):
     with os.fdopen(fd,'w') as f: json.dump(data,f); f.flush(); os.fsync(f.fileno())
     os.replace(tmp,PROFILE)
 
+def init_undo87():
+ # Run inside the container as the dashboard user after installing the public certificate.
+ cert=ROOT/'backup87.crt'
+ subprocess.run(['openssl','x509','-in',str(cert),'-noout'],check=True,timeout=10)
+ if not any(os.path.lexists(ROOT/n) for n in ('undo87.key','undo87.crt','backup87.enabled')):
+  with tempfile.TemporaryDirectory(dir=ROOT) as td:
+   key,crt=Path(td)/'undo87.key',Path(td)/'undo87.crt'
+   subprocess.run(['openssl','req','-x509','-newkey','rsa:3072','-nodes','-days','3650',
+                   '-subj','/CN=Local undo','-keyout',str(key),'-out',str(crt)],
+                  check=True,timeout=90,stderr=subprocess.DEVNULL)
+   key.chmod(0o600)
+   for p in (key,crt):os.link(p,ROOT/p.name)
+ if undo87(undo87(b'test'),True)!=b'test':raise ValueError('Undo key mismatch')
+ (ROOT/'backup87.enabled').touch(mode=0o600)
+ plain=ROOT/'vless.conf.previous'
+ if plain.exists():
+  if plain.is_symlink() or (ROOT/'vless.conf.previous.cms').exists():raise ValueError('Undo conflict')
+  save_previous87(plain.read_bytes())
+
+def web_credentials87():
+ # Only the public archive certificate is shared with the host. The undo
+ # key is separate because the dashboard must be able to undo a link change.
+ cert=ROOT/'backup87.crt'
+ undo=ROOT/'undo87.crt'
+ key=ROOT/'undo87.key'
+ if not any(os.path.lexists(p) for p in (cert,undo,key,ROOT/'backup87.enabled')):return None
+ import stat
+ for p,mask in ((cert,0o022),(undo,0o022),(key,0o077)):
+  st=p.lstat()
+  if not stat.S_ISREG(st.st_mode) or st.st_mode&mask or st.st_uid not in (0,os.geteuid()):
+   raise ValueError('Unsafe backup credentials')
+ return cert,undo,key
+
+def undo87(data,decrypt=False):
+ _,cert,key=web_credentials87()
+ args=(['-decrypt','-inform','DER','-recip',str(cert),'-inkey',str(key),'-passin','pass:']
+       if decrypt else ['-encrypt','-aes-256-gcm','-outform','DER',str(cert)])
+ return subprocess.run(['openssl','cms','-binary',*args],input=data,stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL,timeout=15,check=True).stdout
+
+def save_previous87(data):
+ plain=ROOT/'vless.conf.previous'
+ target=plain
+ if web_credentials87():
+  encrypted=undo87(data)
+  if undo87(encrypted,True)!=data:raise ValueError('Backup verification failed')
+  data=encrypted
+  target=ROOT/'vless.conf.previous.cms'
+ with tempfile.TemporaryDirectory(dir=ROOT) as td:
+  tmp=Path(td)/'undo'
+  with tmp.open('xb') as f:
+   os.fchmod(f.fileno(),0o600)
+   f.write(data);f.flush();os.fsync(f.fileno())
+  os.replace(tmp,target)
+  if target!=plain:plain.unlink(missing_ok=True)
+
+def previous87():
+ p=ROOT/'vless.conf.previous.cms'
+ if web_credentials87() and p.exists():return undo87(p.read_bytes(),True).decode().strip()
+ return (ROOT/'vless.conf.previous').read_text().strip()
+
+def archive87():
+ credentials=web_credentials87()
+ with tempfile.TemporaryDirectory(dir=ROOT) as td:
+  snap=Path(td)/'history.sqlite'
+  from contextlib import closing
+  with closing(db()) as src,closing(sqlite3.connect(snap)) as dst:src.backup(dst)
+  archive=Path(td)/'backup.zip'
+  with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
+   z.write(snap,'history.sqlite')
+   for name in ('vless.conf','profiles.json','settings50.json',settings_path.name,'admin.token','observer.token','dashboard.py','index.html'):
+    p=ROOT/name
+    if p.is_symlink():raise ValueError('Invalid source')
+    if p.is_file():z.write(p,name)
+  if credentials:
+   encrypted=Path(td)/'backup.zip.cms'
+   with archive.open('rb') as src,encrypted.open('xb') as dst:
+    subprocess.run(['openssl','cms','-binary','-encrypt','-aes-256-gcm','-outform','DER','-stream',str(credentials[0])],
+                   stdin=src,stdout=dst,stderr=subprocess.DEVNULL,check=True,timeout=120)
+   archive=encrypted
+  archive.chmod(0o600)
+  with archive.open('rb') as f:os.fsync(f.fileno())
+  name='backup50-'+secrets.token_hex(12)+'.zip'+('.cms' if credentials else '')
+  os.replace(archive,ROOT/name)
+  return {'file':name,'warning':'Encrypted CMS' if credentials else 'Contains secrets; private local backup'}
+
 def activate(link):
     valid_link(link)
-    old=CONF.read_bytes(); backup=ROOT/'vless.conf.previous'
-    fd=os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-    with os.fdopen(fd,'wb') as f: f.write(old)
+    old=CONF.read_bytes(); save_previous87(old)
     with CONF.open('r+b') as f:
         try: f.seek(0); f.write((link+'\n').encode()); f.truncate(); f.flush(); os.fsync(f.fileno())
         except OSError:
@@ -149,12 +233,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n=int(self.headers.get('Content-Length','0')); 
             if not 0<n<=16384: raise ValueError()
-            payload=json.loads(self.rfile.read(n)); link=(ROOT/'vless.conf.previous').read_text().strip() if self.path=='/api/restore' else payload['link'].strip(); u=urlsplit(link)
+            payload=json.loads(self.rfile.read(n)); link=previous87() if self.path=='/api/restore' else payload['link'].strip(); u=urlsplit(link)
             if u.scheme!='vless' or not u.hostname or not u.username or not u.port or any(x.isspace() for x in link): raise ValueError()
             with lock:
-                old=CONF.read_bytes(); backup=ROOT/'vless.conf.previous'; backup.write_bytes(old); backup.chmod(0o600)
-                # Preserve the inode of the existing Docker file bind mount.
-                with CONF.open('r+b') as f: f.seek(0); f.write((link+'\n').encode()); f.truncate(); f.flush(); os.fsync(f.fileno())
+                activate(link)
             self.reply({'ok':True,'message':'Сохранено. Перезапусти контейнер vless-to-http через ZimaOS.'})
         except Exception: self.reply({'error':'Не удалось сохранить ссылку. Проверь формат и права файла.'},400)
 import urllib.request,urllib.parse,http.cookiejar,secrets,base64
@@ -413,16 +495,8 @@ class HandlerPlus(Handler50):
     event50('events viewed')
     with db() as con:result=con.execute('select t,action from events50 order by t desc limit 100').fetchall()
    elif a=='backup':
-    assert d.get('confirm') is True
-    fd,tmp=tempfile.mkstemp(dir=ROOT,prefix='backup50-',suffix='.zip');os.close(fd)
-    with tempfile.TemporaryDirectory() as td:
-     snap=Path(td)/'history.sqlite'
-     with db() as src,sqlite3.connect(snap) as dst:src.backup(dst)
-     with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as z:
-      z.write(snap,'history.sqlite')
-      for name in ('vless.conf','profiles.json','settings50.json',settings_path.name,'admin.token','dashboard.py','index.html'):
-       if (ROOT/name).is_file():z.write(ROOT/name,name)
-    result={'file':Path(tmp).name,'warning':'Contains secrets; root-only local backup'}
+    if d.get('confirm') is not True:raise ValueError()
+    result=archive87()
    else:raise ValueError('Unknown action')
    event50(a);return self.reply({'result':result})
   except urllib.error.HTTPError as ex:return self.reply({'error':'Remote HTTP '+str(ex.code)},400)
