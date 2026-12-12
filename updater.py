@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='6.3'
+UPDATER_VERSION='6.4'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -143,6 +143,115 @@ def srp63(d):
  result['t']=time.time()
  atomic(R/'srp63.status',json.dumps(result).encode())
 
+SRP_DIR=pathlib.Path('/DATA/AppData/sonarr-russian-proxy')
+SRP_CONTAINER='sonarr-russian-search'
+def srp_version(data):
+ import re
+ m=re.search(rb"^VERSION\s*=\s*['\"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['\"]",data,re.M)
+ if not m:raise ValueError('Missing proxy version')
+ return m.group(1).decode()
+def srp_candidate(data,expected):
+ import io
+ with zipfile.ZipFile(io.BytesIO(data)) as z:
+  matches=[i for i in z.infolist() if i.filename=='proxy.py']
+  if len(matches)!=1 or matches[0].file_size>1000000 or stat.S_ISLNK(matches[0].external_attr>>16):raise ValueError('Invalid proxy archive')
+  b=z.read(matches[0])
+ compile(b,'proxy.py','exec')
+ if srp_version(b)!=expected:raise ValueError('Version mismatch')
+ return b
+def srp_release(current,download=False):
+ from github_updates import fetch,version
+ import re
+ repo='punisher89/Dashboard'
+ release=json.loads(fetch('https://api.github.com/repos/'+repo+'/releases/latest',1000000))
+ if release.get('draft') or release.get('prerelease'):raise ValueError('Not stable')
+ assets={a['name']:a for a in release['assets']}
+ versions=[]
+ for name in assets:
+  m=re.fullmatch(r'sonarr-russian-proxy-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.zip',name)
+  if m and name+'.sha256' in assets:versions.append(m.group(1))
+ if not versions:return None,None
+ latest=max(versions,key=version)
+ if not download or version(latest)<=version(current):return latest,None
+ name='sonarr-russian-proxy-'+latest+'.zip'
+ def asset(n,limit):
+  url=assets[n]['browser_download_url']
+  if not url.startswith('https://github.com/'+repo+'/releases/download/'):raise ValueError('Invalid asset')
+  return fetch(url,limit)
+ checksum=asset(name+'.sha256',4096).decode().split()[0].lower()
+ data=asset(name,20000000)
+ if hashlib.sha256(data).hexdigest()!=checksum:raise ValueError('Checksum mismatch')
+ return latest,srp_candidate(data,latest)
+def srp_compose(*args):
+ subprocess.run(['docker','compose','--project-directory',str(SRP_DIR),'-f',str(SRP_DIR/'compose.yaml'),*args],check=True,timeout=240,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def srp_health(expected):
+ code="import os,json,urllib.request,urllib.parse; u='http://127.0.0.1:8090'; assert urllib.request.urlopen(u+'/health',timeout=3).status==200; d=json.load(urllib.request.urlopen(u+'/stats?'+urllib.parse.urlencode({'apikey':os.environ['PROXY_KEY']}),timeout=3)); print(d['version'])"
+ for _ in range(15):
+  try:
+   if subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',code],timeout=8,text=True,stderr=subprocess.DEVNULL).strip()==expected:return
+  except Exception:pass
+  time.sleep(2)
+ raise RuntimeError('Proxy health check failed')
+def srp_snapshot(dest):
+ import sqlite3
+ dest.mkdir(mode=0o700,parents=True,exist_ok=True)
+ for name in ('proxy.py','.env','compose.yaml','Dockerfile'):
+  p=SRP_DIR/name
+  if p.is_symlink() or not p.is_file():raise ValueError('Invalid proxy file')
+  atomic(dest/name,p.read_bytes())
+ db=SRP_DIR/'data/cache.db'
+ if db.is_symlink():raise ValueError('Invalid cache')
+ if db.exists():
+  with sqlite3.connect(str(db)) as src,sqlite3.connect(str(dest/'cache.db')) as dst:src.backup(dst)
+  os.chmod(dest/'cache.db',0o600)
+ image=subprocess.check_output(['docker','inspect','--format','{{.Image}}',SRP_CONTAINER],timeout=10,text=True).strip()
+ subprocess.run(['docker','tag',image,'srp-dashboard-backup:previous'],check=True,timeout=15)
+ image_name=subprocess.check_output(['docker','inspect','--format','{{.Config.Image}}',SRP_CONTAINER],timeout=10,text=True).strip()
+ atomic(dest/'image-name',image_name.encode())
+def srp_restore(dest):
+ # Only code/image is rolled back; live settings and database are retained.
+ b=(dest/'proxy.py').read_bytes()
+ atomic(SRP_DIR/'proxy.py',b)
+ subprocess.run(['docker','tag','srp-dashboard-backup:previous',(dest/'image-name').read_text()],check=True,timeout=15)
+ srp_compose('up','-d','--no-build','--force-recreate')
+ srp_health(srp_version(b))
+def srp_update64(action):
+ from github_updates import version
+ base=S/'srp';base.mkdir(mode=0o700,parents=True,exist_ok=True)
+ marker=base/'auto'; backup=base/'previous'; state={'t':time.time(),'auto':marker.exists()}
+ try:
+  current=srp_version((SRP_DIR/'proxy.py').read_bytes());state['current']=current
+  if action=='auto_on':atomic(marker,b'1')
+  elif action=='auto_off':marker.unlink(missing_ok=True)
+  elif action=='rollback':
+   marker.unlink(missing_ok=True);srp_restore(backup);state['message']='Rollback successful'
+  else:
+   latest,data=srp_release(current,action=='install' or (action=='check' and marker.exists()))
+   state['latest']=latest;state['available']=bool(latest and version(latest)>version(current))
+   state['message']='Checked' if latest else 'No proxy asset in latest release'
+   if data is not None:
+    if backup.exists():shutil.rmtree(backup)
+    srp_snapshot(backup)
+    try:
+     atomic(SRP_DIR/'proxy.py',data)
+     srp_compose('up','-d','--build','--force-recreate')
+     srp_health(latest);state['message']='Update successful'
+    except Exception:
+     marker.unlink(missing_ok=True)
+     srp_restore(backup);state['message']='Update failed; previous version restored'
+  state['current']=srp_version((SRP_DIR/'proxy.py').read_bytes())
+ except Exception as ex:
+  marker.unlink(missing_ok=True);state['message']='Error: '+type(ex).__name__
+ state.update(t=time.time(),auto=marker.exists(),rollback=(backup/'image-name').is_file())
+ atomic(R/'srp64.status',json.dumps(state).encode())
+ atomic(base/'last-check',str(time.time()).encode())
+def srp_auto64():
+ base=S/'srp'
+ if not (base/'auto').exists():return
+ try:last=float((base/'last-check').read_text())
+ except (OSError,ValueError):last=0
+ if time.time()-last>=3600:srp_update64('check')
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -152,10 +261,13 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
    elif d['action']=='srp_admin':srp63(d)
+   elif d['action']=='srp_update':
+    if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
+    srp_update64(d['operation'])
    else:subprocess.check_output(['docker',d['action'],c],timeout=35,stderr=subprocess.DEVNULL)
    result['action']=d['action']
   result['state']=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',c],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
@@ -177,7 +289,7 @@ def main():
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
-  try:srp60()
+  try:srp60();srp_auto64()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
   if not q.exists():
