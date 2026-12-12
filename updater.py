@@ -1200,6 +1200,17 @@ def media90_probe(row):
  except Exception as ex:result.update(state='error',error=type(ex).__name__)
  result['ms']=round((time.monotonic()-start)*1000)
  return result
+
+def media90_events(old,result):
+ previous={x['id']:x.get('state') for x in old.get('services',[])}
+ events=[x for x in old.get('events',[]) if result['t']-x.get('t',0)<30*86400]
+ for x in result['services']:
+  before=previous.get(x['id'])
+  after=x.get('state')
+  if after in ('ok','error') and before!=after and (before is not None or after=='error'):
+   events.append({'t':result['t'],'id':x['id'],'state':after,'previous':before})
+ return events[-200:]
+
 def media90_poll(rows,now):
  from concurrent.futures import ThreadPoolExecutor
  # One bounded batch per minute, no background workers between timer runs.
@@ -1209,6 +1220,7 @@ def media90_poll(rows,now):
  if 0<=now-old.get('t',0)<60:return old
  with ThreadPoolExecutor(max_workers=4) as pool:
   result={'t':now,'services':list(pool.map(media90_probe,rows))}
+ result['events']=media90_events(old,result)
  result['host']=media90_host()
  result['dependencies']=media90_dependencies(rows,result['services'])
  try:result['analytics']=media90_history(result)
