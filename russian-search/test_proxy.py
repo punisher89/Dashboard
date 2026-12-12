@@ -39,6 +39,29 @@ class Tests(unittest.TestCase):
   with patch.object(proxy,'library_cache',(0,[])),patch.object(proxy,'fetch',return_value=b'[{"title":"Test","tvdbId":1}]') as f:
    self.assertEqual(proxy.series_rows(),proxy.series_rows())
    self.assertEqual(f.call_count,1)
+ def test_movie_cache_and_namespace(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'TK','token'),patch.object(proxy,'fetch',return_value=b'{"title":"Фильм"}') as f:
+   self.assertEqual(proxy.resolve({'t':'movie','tmdbid':'123'}),'Фильм')
+   self.assertEqual(proxy.resolve({'t':'movie','tmdbid':'123'}),'Фильм')
+   self.assertEqual(f.call_count,1)
+   self.assertIn('/movie/123?',f.call_args.args[0])
+   self.assertEqual(proxy.admin({'action':'overview'})['cache'][0][0],'movie:123')
+ def test_movie_year_and_ambiguity(self):
+  rows=[{'title':'Test','year':2000,'tmdbId':1},{'title':'Test','year':2020,'tmdbId':2}]
+  with patch.object(proxy,'RK','key'),patch.object(proxy,'movie_rows',return_value=rows):
+   self.assertIsNone(proxy.movie_id({'q':'Test'}))
+   self.assertEqual(proxy.movie_id({'q':'Test (2020)'}),'2')
+   self.assertEqual(proxy.movie_id({'q':'Test','year':'2000'}),'1')
+  self.assertTrue(proxy.is_movie({'t':'search','cat':'2000,2040'}))
+  self.assertFalse(proxy.is_movie({'t':'search','cat':'2000,5000'}))
+ def test_movie_search_preserves_year(self):
+  from unittest.mock import Mock
+  h=object.__new__(proxy.Handler);h.path='/12/api?t=movie&q=Test+2020&tmdbid=123&cat=2000&apikey=fixture';h.reply=Mock()
+  rss=b'<rss><channel><item><guid>1</guid></item></channel></rss>'
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'),patch.object(proxy,'resolve',return_value='Фильм'),patch.object(proxy,'upstream',return_value=rss) as search:
+   h.do_GET()
+   self.assertEqual(h.reply.call_args.args[0],200)
+   self.assertEqual(search.call_args.args[1],{'t':'movie','q':'Фильм 2020','cat':'2000'})
  def test_route(self):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
