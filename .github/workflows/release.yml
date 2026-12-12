@@ -43,7 +43,7 @@ jobs:
           python3 -m py_compile dashboard.py updater.py github_updates.py
           sh -n install-updater.sh
           name="vless-dashboard-${RELEASE_TAG#v}.zip"
-          zip "$name" dashboard.py index.html updater.py github_updates.py install-updater.sh README-GITHUB.txt
+          zip "$name" dashboard.py index.html updater.py github_updates.py install-updater.sh README-GITHUB.txt components.json
           unzip -t "$name"
           sha256sum "$name" > "$name.sha256"
       - name: Publish release
