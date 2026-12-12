@@ -18,8 +18,11 @@ stats=dict(searches=0,cache_hits=0,cache_misses=0,translations=0,errors=0,origin
 def bump(**values):
  with lock:
   for k,v in values.items(): stats[k]+=v
+def parse_xml(b):
+ if re.search(br'<!\s*(?:DOCTYPE|ENTITY)',b,re.I):raise ValueError('Unsafe XML')
+ return ET.fromstring(b)
 def count(b):
- return len(ET.fromstring(b).findall('./channel/item'))
+ return len(parse_xml(b).findall('./channel/item'))
 def status():
  with lock: return dict(stats,version=VERSION,tmdb_proxy=bool(os.getenv('TMDB_PROXY','http://192.168.1.94:9000')))
 
@@ -34,8 +37,8 @@ def fetch(url,headers=None):
  if remaining<=0:raise TimeoutError('Search budget')
  active=tmdb_opener if urllib.parse.urlsplit(url).hostname=='api.themoviedb.org' else opener
  with active.open(urllib.request.Request(url,headers=headers or {}),timeout=min(15,remaining)) as r:
-  b=r.read(8*1024*1024+1)
-  if len(b)>8*1024*1024: raise ValueError('response too large')
+  b=r.read(4*1024*1024+1)
+  if len(b)>4*1024*1024: raise ValueError('response too large')
   return b
 
 def norm(s): return ''.join(c for c in s.casefold().replace('ё','е') if c.isalnum())
@@ -180,8 +183,19 @@ def resolve(q,cfg=None):
 
 def upstream(idx,q):
  return fetch(P+'/'+idx+'/api?'+urllib.parse.urlencode(dict(q,apikey=PK)))
+def item_keys(item):
+ keys=set()
+ for tag in ('guid','link'):
+  value=item.findtext(tag)
+  if value:keys.add(tag+':'+value)
+ for attr in item.findall('{'+NS+'}attr'):
+  if attr.get('name','').lower() in ('infohash','info_hash') and re.fullmatch('[a-fA-F0-9]{40}',attr.get('value','')):
+   keys.add('hash:'+attr.get('value').lower())
+ if not keys and item.findtext('title'):keys.add('title:'+item.findtext('title'))
+ return keys
+
 def merge(a,b,limit):
- x=ET.fromstring(a); y=ET.fromstring(b); ch=x.find('channel'); other=y.find('channel')
+ x=parse_xml(a); y=parse_xml(b); ch=x.find('channel'); other=y.find('channel')
  if ch is None or other is None: return a
  # Preserve channel metadata and original-first ordering in one pass.
  seen=set()
@@ -189,9 +203,9 @@ def merge(a,b,limit):
  for source in (ch,other):
   for item in source.iterfind('item'):
    if len(selected)>=limit:break
-   key=item.findtext('guid') or item.findtext('link') or item.findtext('title')
-   if key and key in seen:continue
-   if key:seen.add(key)
+   keys=item_keys(item)
+   if keys & seen:continue
+   seen.update(keys)
    selected.append(item)
   if len(selected)>=limit:break
  ch[:]=[node for node in ch if node.tag!='item']+selected
@@ -244,6 +258,9 @@ def admin(d):
    c.execute('INSERT OR REPLACE INTO manual_aliases VALUES(?,?)',(key,json.dumps(values)))
   return {'ok':True}
  if a=='save_settings':return {'settings':save_settings(d)}
+ if a=='analytics':
+  with closing(database()) as c,c:
+   return {'indexers':c.execute("SELECT idx,count(*),sum(original),sum(russian),round(avg(ms)),sum(error!='') FROM searches GROUP BY idx").fetchall(),'history':c.execute('SELECT * FROM searches ORDER BY rowid DESC LIMIT 1000').fetchall()}
  if a=='overview':
   with closing(database()) as c,c:
    return {'version':VERSION,'history':c.execute('SELECT * FROM searches ORDER BY rowid DESC LIMIT 50').fetchall(),'indexers':c.execute('SELECT idx,count(*),sum(error!=\'\'),round(avg(ms)),sum(original),sum(russian) FROM searches GROUP BY idx').fetchall(),'cache':c.execute('SELECT * FROM titles ORDER BY ts DESC LIMIT 200').fetchall(),'overrides':c.execute('SELECT * FROM overrides ORDER BY id LIMIT 200').fetchall()}
