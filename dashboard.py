@@ -463,7 +463,7 @@ class Handler60(Handler51):
  def do_GET(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
-  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status')))
+  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status')))
  def do_POST(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_POST()
   if not self.gate():return
@@ -471,10 +471,15 @@ class Handler60(Handler51):
   if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Origin'},403)
   try:
    n=int(self.headers.get('Content-Length',0))
-   if not 0<n<=1024:raise ValueError()
+   if not 0<n<=4096:raise ValueError()
    d=json.loads(self.rfile.read(n))
-   if d.get('action') not in ('start','stop','restart','tmdb_check') or d.get('confirm') is not True:raise ValueError()
-   atomic50('srp60.request',{'action':d['action'],'t':time.time()})
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check') or d.get('confirm') is not True:raise ValueError()
+   req={'action':d['action'],'t':time.time()}
+   if d['action']=='title_check':
+    title=d.get('title')
+    if not isinstance(title,str) or not 0<len(title.strip())<=200 or any(ord(c)<32 or ord(c)==127 for c in title):raise ValueError()
+    req['title']=title.strip()
+   atomic50('srp60.request',req)
    return self.reply({'message':'Queued'})
   except Exception:return self.reply({'error':'Invalid request'},400)
 
