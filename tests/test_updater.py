@@ -21,7 +21,7 @@ class UpdateTests(unittest.TestCase):
         for n,b in self.old.items(): (self.r/n).write_bytes(b)
         (self.r/'admin.token').write_text('test-only')
         (self.s/'version').write_text('5.4')
-        for p in (patch.object(updater,'R',self.r), patch.object(updater,'S',self.s), patch.object(sys,'argv',['updater.py']), patch.object(updater.time,'sleep'), patch.object(updater,'srp60'), patch.object(updater,'diag83_tick')):
+        for p in (patch.object(updater,'R',self.r), patch.object(updater,'S',self.s), patch.object(sys,'argv',['updater.py']), patch.object(updater.time,'sleep'), patch.object(updater,'srp60'), patch.object(updater,'diag83_tick'), patch.object(updater,'media90_tick')):
             p.start(); self.addCleanup(p.stop)
         self.restart = patch.object(updater.subprocess,'run').start()
         self.addCleanup(patch.stopall)
