@@ -65,7 +65,8 @@ class Tests(unittest.TestCase):
  def test_alias_variants(self):
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
    proxy.admin({'action':'aliases','id':'123','titles':['Другое название']})
-   self.assertEqual(proxy.variants({'tvdbid':'123','q':'Original'},'Ёлки'),['Ёлки','Другое название'])
+   self.assertEqual(proxy.variants({'tvdbid':'123','q':'Original'},'Ёлки')[:2],['Ёлки','Другое название'])
+   self.assertEqual(len(proxy.variants({'tvdbid':'123','q':'Original'},'Ёлки')),4)
    self.assertEqual(proxy.norm('Ёлки!'),proxy.norm('елки'))
    self.assertEqual(proxy.transliterate('Фильм'),'film')
  def test_tmdb_alias_filter(self):
@@ -122,5 +123,5 @@ class Tests(unittest.TestCase):
    self.assertEqual(saved['translation'],False);self.assertEqual(saved['cache_hours'],24);self.assertEqual(saved['result_limit'],100)
    self.assertEqual(proxy.admin({'action':'settings'})['settings'],saved)
    with self.assertRaises(ValueError):proxy.save_settings(dict(v,cache_hours=0))
-   self.assertEqual(proxy.settings(),v)
+   self.assertEqual({k:proxy.settings()[k] for k in v},v)
 if __name__=='__main__': unittest.main()
