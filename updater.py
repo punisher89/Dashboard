@@ -2,11 +2,13 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
+UPDATER_VERSION='5.8'
+HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
-def status(msg):atomic(R/'update51.status',json.dumps({'current':(S/'version').read_text().strip() if (S/'version').exists() else '5.2','auto':(S/'auto-install').exists(),'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
+def status(msg):atomic(R/'update51.status',json.dumps({'updater_version':UPDATER_VERSION,'current':(S/'version').read_text().strip() if (S/'version').exists() else '5.2','auto':(S/'auto-install').exists(),'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
 def history(action, before, target, result):
  p=R/'update-history.json'
  try:
@@ -20,18 +22,29 @@ def history(action, before, target, result):
 def contents(p):
  with zipfile.ZipFile(p) as z:
   result={}
-  for n in NAMES:
+  names=NAMES
+  if 'components.json' in z.namelist():
+   if z.namelist().count('components.json')!=1 or z.getinfo('components.json').file_size>4096:raise ValueError('Invalid manifest')
+   manifest=json.loads(z.read('components.json'))
+   if manifest.get('schema')!=1 or manifest.get('components')!=list(NAMES+HOST_NAMES):raise ValueError('Incompatible components')
+   names=NAMES+HOST_NAMES
+  for n in names:
    matches=[i for i in z.infolist() if i.filename==n]
    if len(matches)!=1 or matches[0].file_size>2_000_000 or stat.S_ISLNK(matches[0].external_attr>>16):raise ValueError('Invalid release member')
    result[n]=z.read(matches[0])
-  compile(result['dashboard.py'],'dashboard.py','exec')
+  for n in names:
+   if n.endswith('.py'):compile(result[n],n,'exec')
   if b'<html' not in result['index.html'].lower():raise ValueError('Invalid HTML')
   return result
 def snapshot(p):
  with zipfile.ZipFile(p,'w',zipfile.ZIP_DEFLATED) as z:
   for n in NAMES:z.writestr(n,(R/n).read_bytes())
+  if all((S.parent/n).is_file() for n in HOST_NAMES):
+   z.writestr('components.json',json.dumps({'schema':1,'components':list(NAMES+HOST_NAMES)}))
+   for n in HOST_NAMES:z.writestr(n,(S.parent/n).read_bytes())
 def deploy(files):
  for n,b in files.items():
+  if n in HOST_NAMES:continue
   p=R/n
   if not p.is_file() or p.is_symlink():raise ValueError('Invalid target')
   # Preserve inode for existing Docker file bind mounts.
@@ -46,9 +59,14 @@ def deploy(files):
      body=r.read(2000000)
      if path=='/api/status':assert isinstance(json.loads(body),dict)
      else:assert hashlib.sha256(body).digest()==hashlib.sha256(files['index.html']).digest()
-   return
+   break
   except Exception:time.sleep(2)
- raise RuntimeError('Health check failed')
+ else:raise RuntimeError('Health check failed')
+ # Host modules are replaced only after the web health check.
+ for n in HOST_NAMES:
+  if n in files:atomic(S.parent/n,files[n])
+ if all(n in files for n in HOST_NAMES):
+  subprocess.run([sys.executable,'-m','py_compile',*(str(S.parent/n) for n in HOST_NAMES)],check=True,timeout=20)
 def github(force=False,download=False):
  from github_updates import check
  cfgpath=S/'github.json'
@@ -77,6 +95,8 @@ def main():
   if not q.exists():
    github()
    if not (S/'auto-install').exists() or not (S/'stage.zip').exists() or not (S/'stage-version').exists():return
+  from github_updates import version
+  if version((S/'stage-version').read_text().strip())<=version((S/'version').read_text().strip() if (S/'version').exists() else '5.2'):return
    d={'action':'install','t':time.time()}
   else:
    try:
