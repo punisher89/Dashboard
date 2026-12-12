@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.4'
+UPDATER_VERSION='8.5'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -654,6 +654,54 @@ def diag83_tick(now=None,force=False):
   if getattr(ex,'code',None) in (401,403,404,429,500,502,503,504):result['http']=ex.code
  diag83_publish(d,result)
 
+
+def recovery85_config():
+ try:
+  d=json.loads((S/'recovery85.json').read_text())
+  return dict(enabled=d.get('enabled') is True,last=float(d.get('last',0)),failures=int(d.get('failures',0)),attempts=[float(x) for x in d.get('attempts',[])][-3:],event=str(d.get('event',''))[:100])
+ except (OSError,ValueError,TypeError):return dict(enabled=False,last=0,failures=0,attempts=[],event='')
+def recovery85_save(d):
+ atomic(S/'recovery85.json',json.dumps(d).encode())
+ atomic(R/'recovery85.status',json.dumps(dict(d,t=time.time())).encode())
+def recovery85_control(req):
+ d=recovery85_config()
+ if req.get('operation') not in ('on','off'):raise ValueError()
+ d.update(enabled=req['operation']=='on',failures=0,event='enabled' if req['operation']=='on' else 'disabled')
+ recovery85_save(d)
+def recovery85_probe():
+ # Never start an intentionally stopped container.
+ state=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',SRP_CONTAINER],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
+ if state!='running':return 'skipped'
+ code="import urllib.request,json; d=json.load(urllib.request.urlopen('http://127.0.0.1:8090/health',timeout=3)); assert isinstance(d,dict)"
+ try:
+  subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',code],timeout=8,stderr=subprocess.DEVNULL)
+  return 'ok'
+ except (subprocess.CalledProcessError,subprocess.TimeoutExpired):return 'failed'
+def recovery85_tick(now=None):
+ now=time.time() if now is None else now
+ d=recovery85_config()
+ if not d['enabled'] or now-d['last']<60:return
+ d['last']=now
+ d['attempts']=[x for x in d['attempts'] if 0<=now-x<86400]
+ try:state=recovery85_probe()
+ except Exception:state='skipped'
+ d['failures']=min(3,d['failures']+1) if state=='failed' else 0
+ d['event']=state
+ if d['failures']>=3:
+  if len(d['attempts'])>=3 or (d['attempts'] and now-d['attempts'][-1]<900):d['event']='rate_limited'
+  else:
+   try:confirmed=recovery85_probe()
+   except Exception:confirmed='skipped'
+   if confirmed=='failed':
+    d['attempts'].append(now);d['failures']=0;d['event']='restart_pending'
+    recovery85_save(d)
+    try:
+     subprocess.check_output(['docker','restart',SRP_CONTAINER],timeout=35,stderr=subprocess.DEVNULL)
+     d['event']='restarted'
+    except Exception:d['event']='restart_failed'
+   else:d['failures']=0;d['event']=confirmed
+ recovery85_save(d)
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -663,7 +711,7 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto','srp_config','srp_diag') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto','srp_config','srp_diag','srp_recovery') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
    elif d['action']=='srp_admin':srp63(d)
@@ -671,6 +719,7 @@ def srp60():
    elif d['action']=='srp_sync_auto':sync72_control(d)
    elif d['action']=='srp_config':config81(d)
    elif d['action']=='srp_diag':diag83_control(d)
+   elif d['action']=='srp_recovery':recovery85_control(d)
    elif d['action']=='srp_update':
     if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
     srp_update64(d['operation'])
@@ -695,7 +744,7 @@ def main():
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
-  try:srp60();srp_auto64();sync72_tick();diag83_tick()
+  try:srp60();srp_auto64();sync72_tick();diag83_tick();recovery85_tick()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
   if not q.exists():
