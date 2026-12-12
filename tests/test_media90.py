@@ -25,3 +25,13 @@ class MediaRegistryTests(unittest.TestCase):
    self.assertNotIn('fixture',json.dumps(public))
    p.chmod(0o644)
    with self.assertRaises(ValueError):updater.media90_registry()
+
+ def test_sonarr_summary(self):
+  with patch.object(updater,'media90_get',side_effect=[[{'monitored':True,'statistics':{'episodeCount':12,'episodeFileCount':9}}],{'totalRecords':2}]):
+   self.assertEqual(updater.media90_library(self.row()),{'library':1,'monitored':1,'missing':3,'queue':2})
+ def test_radarr_summary(self):
+  with patch.object(updater,'media90_get',side_effect=[[{'monitored':True,'hasFile':False},{'monitored':False,'hasFile':False}],{'totalRecords':0}]):
+   self.assertEqual(updater.media90_library(self.row(type='radarr'))['missing'],1)
+ def test_indexers(self):
+  with patch.object(updater,'media90_get',return_value=[{'enable':True},{'enable':False}]):
+   self.assertEqual(updater.media90_indexers(self.row(type='prowlarr')),{'total':2,'enabled':1})
