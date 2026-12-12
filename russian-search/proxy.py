@@ -9,7 +9,7 @@ S=os.environ.get('SONARR_URL','http://192.168.1.94:8989').rstrip('/')
 PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.environ.get('TMDB_TOKEN',''); KEY=os.environ.get('PROXY_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='1.2'
+VERSION='1.3'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
@@ -35,6 +35,19 @@ def fetch(url,headers=None):
   return b
 
 def norm(s): return ''.join(c for c in s.casefold() if c.isalnum())
+DEFAULT_SETTINGS={'translation':True,'cache_hours':168,'result_limit':500}
+def settings():
+ with closing(database()) as c,c:
+  c.execute('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)')
+  row=c.execute('SELECT value FROM settings WHERE id=1').fetchone()
+  return dict(DEFAULT_SETTINGS,**json.loads(row[0])) if row else dict(DEFAULT_SETTINGS)
+def save_settings(d):
+ v={k:d.get(k) for k in DEFAULT_SETTINGS}
+ if type(v['translation']) is not bool or type(v['cache_hours']) is not int or not 1<=v['cache_hours']<=720 or type(v['result_limit']) is not int or not 10<=v['result_limit']<=500:raise ValueError('Settings')
+ with closing(database()) as c,c:
+  c.execute('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)')
+  c.execute('INSERT OR REPLACE INTO settings VALUES(1,?)',(json.dumps(v),))
+ return v
 def resolve(q):
  if not TK: return None
  with closing(sqlite3.connect(DB)) as c, c:
@@ -50,7 +63,7 @@ def resolve(q):
   manual=c.execute('SELECT title FROM overrides WHERE id=?',(vid,)).fetchone()
   if manual:return manual[0]
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(vid,)).fetchone()
-  if row and time.time()-row[1]<604800:
+  if row and time.time()-row[1]<settings()['cache_hours']*3600:
    bump(cache_hits=1); log.info('Cache hit TVDB=%s',vid); return row[0] or None
   bump(cache_misses=1); log.info('Cache miss TVDB=%s',vid)
   headers={'Authorization':'Bearer '+TK}
@@ -92,6 +105,8 @@ def record(idx,q,ru,n,rn,start,error):
 
 def admin(d):
  a=d.get('action')
+ if a=='settings':return {'settings':settings(),'connections':{'prowlarr':bool(PK),'sonarr':bool(SK),'tmdb':bool(TK),'proxy':bool(KEY),'tmdb_proxy':bool(tmdb_proxy)}}
+ if a=='save_settings':return {'settings':save_settings(d)}
  if a=='overview':
   with closing(database()) as c,c:
    return {'version':VERSION,'history':c.execute('SELECT * FROM searches ORDER BY rowid DESC LIMIT 50').fetchall(),'indexers':c.execute('SELECT idx,count(*),sum(error!=\'\'),round(avg(ms)),sum(original),sum(russian) FROM searches GROUP BY idx').fetchall(),'cache':c.execute('SELECT * FROM titles ORDER BY ts DESC LIMIT 200').fetchall(),'overrides':c.execute('SELECT * FROM overrides ORDER BY id LIMIT 200').fetchall()}
@@ -150,12 +165,12 @@ class Handler(BaseHTTPRequestHandler):
     log.info('Search indexer=%s q=%r season=%r episode=%r',idx,q.get('q',''),q.get('season'),q.get('ep'))
     try:
      n=count(original); bump(original_results=n)
-     title=resolve(q)
+     cfg=settings(); title=resolve(q) if cfg['translation'] else None
      if title and norm(title)!=norm(q.get('q','')):
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
       log.info('Russian query indexer=%s q=%r',idx,title)
       russian=upstream(idx,translated); rn=count(russian)
-      original=merge(original,russian,min(500,max(1,int(q.get('limit','100')))))
+      original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
       bump(translations=1,russian_results=rn)
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
      else: log.info('Results original=%s; no distinct translation',n)
