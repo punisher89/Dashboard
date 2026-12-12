@@ -1122,6 +1122,18 @@ def media90_get(row,operation):
   raw=response.read(4194305)
   if len(raw)>4194304:raise ValueError('Response limit')
   return json.loads(raw)
+
+def media90_library(row):
+ data=media90_get(row,'library')
+ if not isinstance(data,list):raise ValueError('Invalid library')
+ rows=[x for x in data if isinstance(x,dict)]
+ if row['type']=='sonarr':
+  missing=sum(max(0,int(x.get('statistics',{}).get('episodeCount',0))-int(x.get('statistics',{}).get('episodeFileCount',0))) for x in rows if x.get('monitored'))
+ else:missing=sum(x.get('monitored') is True and x.get('hasFile') is not True for x in rows)
+ queue=media90_get(row,'queue')
+ if not isinstance(queue,dict):raise ValueError('Invalid queue')
+ return {'library':len(rows),'monitored':sum(x.get('monitored') is True for x in rows),'missing':missing,'queue':max(0,int(queue.get('totalRecords',0)))}
+
 def media90_probe(row):
  start=time.monotonic()
  result={'id':row['id'],'state':'disabled'}
@@ -1131,6 +1143,9 @@ def media90_probe(row):
   data=media90_get(row,'health')
   if not isinstance(data,dict):raise ValueError('Invalid response')
   result.update(state='ok',version=str(data.get('version',data.get('Version','')))[:40])
+  if row['type'] in ('sonarr','radarr'):
+   try:result['media']=media90_library(row)
+   except Exception as ex:result['media_error']=type(ex).__name__
  except Exception as ex:result.update(state='error',error=type(ex).__name__)
  result['ms']=round((time.monotonic()-start)*1000)
  return result
