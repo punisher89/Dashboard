@@ -1,0 +1,46 @@
+name: Russian Search Proxy release
+on:
+  push:
+    branches: [main]
+    paths: ['russian-search/VERSION']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: dashboard-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate and test proxy
+        working-directory: russian-search
+        run: |
+          set -euo pipefail
+          v=$(cat VERSION)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          python3 -c "import proxy,sys; assert proxy.VERSION == sys.argv[1]" "$v"
+          python3 -m py_compile proxy.py
+          python3 -m unittest -v test_proxy
+          sh -n update.sh
+          docker compose --env-file .env.example config --quiet
+          name="sonarr-russian-proxy-$v.zip"
+          zip "$name" proxy.py Dockerfile compose.yaml .env.example README.txt update.sh test_proxy.py
+          unzip -t "$name"
+          sha256sum "$name" > "$name.sha256"
+          echo "PROXY_ASSET=$name" >> "$GITHUB_ENV"
+      - name: Publish to latest stable Dashboard release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          cd russian-search
+          if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$PROXY_ASSET"; then
+            echo "Asset already exists; refusing to overwrite"
+            exit 1
+          fi
+          gh release upload "$tag" "$PROXY_ASSET" "$PROXY_ASSET.sha256"
