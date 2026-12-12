@@ -109,6 +109,33 @@ class UpdateTests(unittest.TestCase):
         rows=json.loads((self.r/'update-history.json').read_text())
         self.assertEqual(rows[-1]['result'],'recovery_failed')
 
+    def full_stage(self):
+        for n in updater.HOST_NAMES:
+            (self.s.parent/n).write_bytes(b'# old host\n')
+        with zipfile.ZipFile(self.s/'stage.zip','w') as z:
+            for n,b in self.new.items(): z.writestr(n,b)
+            for n in updater.HOST_NAMES: z.writestr(n,b'# new host\n')
+            z.writestr('components.json',json.dumps({'schema':1,'components':list(updater.NAMES+updater.HOST_NAMES)}))
+        (self.s/'stage-version').write_text('v5.8')
+
+    def test_full_component_install_and_rollback(self):
+        self.full_stage()
+        self.request('install')
+        for n in updater.HOST_NAMES:
+            self.assertEqual((self.s.parent/n).read_bytes(),b'# new host\n')
+        self.request('rollback')
+        for n in updater.HOST_NAMES:
+            self.assertEqual((self.s.parent/n).read_bytes(),b'# old host\n')
+        self.assert_files(self.old)
+
+    def test_incompatible_manifest(self):
+        self.stage()
+        with zipfile.ZipFile(self.s/'stage.zip','a') as z:
+            z.writestr('components.json',json.dumps({'schema':99}))
+        with self.assertRaises(ValueError): self.request('install')
+        self.assert_files(self.old)
+        self.restart.assert_not_called()
+
     def test_auto_switch(self):
         self.request('auto_on')
         self.assertTrue(self.status()['auto'])
