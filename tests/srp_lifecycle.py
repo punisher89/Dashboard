@@ -77,6 +77,7 @@ def main():
                 raise AssertionError(url)
             return patch.object(github_updates,'fetch',side_effect=fetch)
         def check_data():
+            assert (app/'proxy.py').stat().st_mode & 0o777 == 0o644
             assert (app/'.env').read_bytes()==env
             assert json.loads(request('/admin',{'action':'overview'}))['overrides']==[['123','Тестовый сериал']]
         try:
@@ -90,6 +91,8 @@ def main():
             verify(target);check_data()
             backup=releases/'srp/previous'
             assert (backup/'.env').read_bytes()==env
+            assert (backup/'.env').stat().st_mode & 0o777 == 0o600
+            assert (backup/'proxy.py').stat().st_mode & 0o777 == 0o600
             with sqlite3.connect(backup/'cache.db') as db:
                 assert db.execute('SELECT title FROM overrides WHERE id=?',('123',)).fetchone()==('Тестовый сериал',)
             print('MANUAL ROLLBACK',flush=True)
