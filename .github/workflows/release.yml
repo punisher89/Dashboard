@@ -55,6 +55,19 @@ jobs:
           zip "$name" dashboard.py index.html updater.py github_updates.py install-updater.sh README-GITHUB.txt components.json
           unzip -t "$name"
           sha256sum "$name" > "$name.sha256"
+      - name: Optional release signature
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_SIGNING_KEY" ]]; then
+            umask 077
+            key=$(mktemp)
+            trap 'rm -f "$key"' EXIT
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+            name="vless-dashboard-${RELEASE_TAG#v}.zip"
+            openssl dgst -sha256 -sign "$key" -out "$name.sig" "$name"
+          fi
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,4 +91,6 @@ jobs:
             sha256sum -c "$asset.sha256"
             proxy_assets=("$asset" "$asset.sha256")
           fi
-          gh release create "$RELEASE_TAG" "$name" "$name.sha256" "${proxy_assets[@]}" --target "$commit" --title "Dashboard ${RELEASE_TAG#v}" --generate-notes
+          signature_assets=()
+          if [[ -f "$name.sig" ]]; then signature_assets=("$name.sig"); fi
+          gh release create "$RELEASE_TAG" "$name" "$name.sha256" "${signature_assets[@]}" "${proxy_assets[@]}" --target "$commit" --title "Dashboard ${RELEASE_TAG#v}" --generate-notes
