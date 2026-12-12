@@ -532,6 +532,9 @@ class Handler60(Handler51):
     if req['operation']=='on':
      if d.get('interval') not in (900,1800,3600,21600,86400):raise ValueError()
      req['interval']=d['interval']
+     ids=d.get('ids')
+     if not isinstance(ids,list) or not 1<=len(ids)<=200 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
+     req['ids']=sorted(set(ids))
    if d['action']=='srp_sync':
     if d.get('operation') not in ('preview','apply'):raise ValueError()
     req['operation']=d['operation']
