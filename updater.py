@@ -42,10 +42,11 @@ def deploy(files):
 def github(force=False,download=False):
  from github_updates import check
  cfgpath=S/'github.json'
- if not cfgpath.exists():return
+ if not cfgpath.exists():status('GitHub configuration missing');return False
  cfg=json.loads(cfgpath.read_text()); last=S/'github-status.json'
  old=json.loads(last.read_text()) if last.exists() else {}
  if not force and time.time()-old.get('checked',0)<max(900,int(cfg.get('interval',3600))):return
+ data=None
  try:
   current=(S/'version').read_text().strip() if (S/'version').exists() else '5.2'
   result,data=check(cfg,current,download or cfg.get('auto_download',False))
@@ -53,7 +54,7 @@ def github(force=False,download=False):
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');atomic(S/'stage-version',result['latest'].encode())
   result['message']='GitHub check complete'
  except Exception as ex:result={'checked':time.time(),'message':'GitHub: '+type(ex).__name__}
- atomic(last,json.dumps(result).encode());atomic(R/'github52.status',json.dumps(result).encode());status(result['message'])
+ atomic(last,json.dumps(result).encode());atomic(R/'github52.status',json.dumps(result).encode());status(result['message']);return result.get('message')=='GitHub check complete' and data is not None
 def main():
  S.mkdir(mode=0o700,parents=True,exist_ok=True)
  with (S/'lock').open('a') as lock:
@@ -65,7 +66,7 @@ def main():
   q=R/'update51.request'
   if not q.exists():
    github()
-   if not (S/'auto-install').exists() or not (S/'stage.zip').exists():return
+   if not (S/'auto-install').exists() or not (S/'stage.zip').exists() or not (S/'stage-version').exists():return
    d={'action':'install','t':time.time()}
   else:
    try:
@@ -80,7 +81,7 @@ def main():
    else:(S/'auto-install').unlink(missing_ok=True)
    status('Automatic installation enabled' if action=='auto_on' else 'Automatic installation disabled');return
   if action=='update_now':
-   github(True,True)
+   if not github(True,True):return
    if not (S/'stage.zip').exists():return
    action='install'
   if action=='rollback':(S/'auto-install').unlink(missing_ok=True)
@@ -91,6 +92,8 @@ def main():
   try:deploy(files)
   except Exception:
    (S/'auto-install').unlink(missing_ok=True)
+   if action=='install':
+    (S/'stage.zip').unlink(missing_ok=True);(S/'stage-version').unlink(missing_ok=True)
    try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored')
    except Exception:status('Rollback health check failed; manual recovery required')
    return
