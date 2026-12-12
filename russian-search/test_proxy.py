@@ -80,6 +80,36 @@ class Tests(unittest.TestCase):
   with patch.object(proxy,'fetch',return_value=b'{"movie_results":[{"id":42}]}') as f:
    self.assertEqual(proxy.movie_id({'imdbid':'123'}),'42')
    self.assertIn('tt0000123?',f.call_args.args[0])
+ def test_search_strategies_and_limits(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
+   v=proxy.save_settings({'strategy':'combined','max_variants':4,'budget_seconds':45})
+   self.assertEqual(v['strategy'],'combined');self.assertEqual(v['max_variants'],4)
+   self.assertEqual(v['budget_seconds'],45)
+   with self.assertRaises(ValueError):proxy.save_settings({'strategy':'invalid'})
+   proxy.admin({'action':'save_indexer_settings','id':'12','strategy':'russian'})
+   self.assertEqual(proxy.indexer_settings('12')['strategy'],'russian')
+   proxy.admin({'action':'save_indexer_settings','id':'12','strategy':'inherit'})
+   self.assertEqual(proxy.indexer_settings('12')['strategy'],'combined')
+ def test_caps_csv_routes(self):
+  from unittest.mock import Mock
+  h=object.__new__(proxy.Handler);h.path='/12/caps?apikey=fixture';h.headers={}
+  h.reply=Mock()
+  with patch.object(proxy,'KEY','fixture'),patch.object(proxy,'PK','prowlarr'),patch.object(proxy,'fetch',return_value=b'<caps/>') as f:
+   h.do_GET()
+   self.assertEqual(h.reply.call_args.args[:2],(200,b'<caps/>'))
+   self.assertIn('/api/v1/indexer/12/caps',f.call_args.args[0])
+  h.path='/analytics.csv?apikey=fixture';h.reply=Mock()
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'):
+   h.do_GET()
+   self.assertIn(b'timestamp,indexer,query',h.reply.call_args.args[1])
+ def test_pagination_translates_nonzero_offset(self):
+  from unittest.mock import Mock
+  h=object.__new__(proxy.Handler);h.path='/12/api?t=tvsearch&q=Show&offset=100&apikey=fixture';h.reply=Mock()
+  rss=b'<rss><channel><item><guid>1</guid></item></channel></rss>'
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'),patch.object(proxy,'resolve',return_value='Шоу'),patch.object(proxy,'upstream',return_value=rss) as up:
+   h.do_GET()
+   self.assertEqual(h.reply.call_args.args[0],200)
+   self.assertTrue(any(x.args[1].get('offset')=='100' for x in up.call_args_list))
  def test_route(self):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
@@ -88,8 +118,9 @@ class Tests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
    self.assertEqual(proxy.settings(),proxy.DEFAULT_SETTINGS)
    v={'translation':False,'cache_hours':24,'result_limit':100}
-   self.assertEqual(proxy.admin(dict(v,action='save_settings'))['settings'],v)
-   self.assertEqual(proxy.admin({'action':'settings'})['settings'],v)
+   saved=proxy.admin(dict(v,action='save_settings'))['settings']
+   self.assertEqual(saved['translation'],False);self.assertEqual(saved['cache_hours'],24);self.assertEqual(saved['result_limit'],100)
+   self.assertEqual(proxy.admin({'action':'settings'})['settings'],saved)
    with self.assertRaises(ValueError):proxy.save_settings(dict(v,cache_hours=0))
    self.assertEqual(proxy.settings(),v)
 if __name__=='__main__': unittest.main()
