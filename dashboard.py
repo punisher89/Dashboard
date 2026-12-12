@@ -596,8 +596,23 @@ class Handler60(Handler51):
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
   return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status'),sync=update_status54('sync71.status'),sync_auto=update_status54('sync72.status'),config=update_status54('config81.status'),diagnostics=update_status54('diag83.status'),recovery=update_status54('recovery85.status')))
+ def media90_post(self):
+  if not self.gate():return
+  if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):return self.reply({'error':'Origin'},403)
+  if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Origin'},403)
+  try:
+   n=int(self.headers.get('Content-Length',0))
+   if not 0<n<=4096:raise ValueError()
+   d=json.loads(self.rfile.read(n));row=d['instance']
+   if d.get('confirm') is not True or not isinstance(row,dict) or set(row)!={'id','type','name','url','token','enabled'}:raise ValueError()
+   if any(not isinstance(row[k],str) or len(row[k])>2048 for k in ('id','type','name','url','token')) or type(row['enabled']) is not bool:raise ValueError()
+   if (ROOT/'media90.request').exists():return self.reply({'error':'Request pending'},409)
+   atomic50('media90.request',{'instance':row,'t':time.time()})
+   return self.reply({'queued':True})
+  except Exception:return self.reply({'error':'Invalid request'},400)
  def do_POST(self):
   if self.observer87():return self.reply({'error':'Read only'},403)
+  if urlsplit(self.path).path=='/api/media90':return self.media90_post()
   if self.authorized():
    path=urlsplit(self.path).path
    if path in ('/api/srp60','/api/update51','/api/v50/action','/api/settings42','/api/check','/api/link','/api/restore','/api/profiles','/api/dns','/api/probe','/api/restart','/api/speed','/api/xui','/api/qr','/api/telegram'):
