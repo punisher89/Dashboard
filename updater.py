@@ -1150,10 +1150,32 @@ def media90_indexers(row):
  if not isinstance(data,list):raise ValueError('Invalid indexers')
  return {'total':len(data),'enabled':sum(x.get('enable') is True for x in data if isinstance(x,dict))}
 
+
+def media90_qbit(row):
+ from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,HTTPCookieProcessor,Request
+ from urllib.parse import urlencode
+ from http.cookiejar import CookieJar
+ class NoRedirect(HTTPRedirectHandler):
+  def redirect_request(self,*a,**kw):return None
+ user,sep,password=row['token'].partition(':')
+ if not sep or not user or not password:raise ValueError('qBittorrent requires username:password')
+ opener=build_opener(ProxyHandler({}),NoRedirect(),HTTPCookieProcessor(CookieJar()))
+ headers={'Referer':row['url']+'/'}
+ with opener.open(Request(row['url']+'/api/v2/auth/login',data=urlencode({'username':user,'password':password}).encode(),headers=headers),timeout=4) as response:
+  if response.read(64).strip()!=b'Ok.':raise ValueError('Login failed')
+ with opener.open(Request(row['url']+'/api/v2/transfer/info',headers=headers),timeout=4) as response:
+  data=json.loads(response.read(65536))
+ return {k:max(0,int(data.get(k,0))) for k in ('dl_info_speed','up_info_speed','dl_info_data','up_info_data')}
+
 def media90_probe(row):
  start=time.monotonic()
  result={'id':row['id'],'state':'disabled'}
  if not row['enabled']:return result
+ if row['type']=='qbittorrent':
+  try:result.update(state='ok',transfer=media90_qbit(row))
+  except Exception as ex:result.update(state='error',error=type(ex).__name__)
+  result['ms']=round((time.monotonic()-start)*1000)
+  return result
  if row['type'] not in MEDIA90_ROUTES:return dict(result,state='unsupported')
  try:
   data=media90_get(row,'health')
