@@ -28,9 +28,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
 tmdb_proxy=os.getenv('TMDB_PROXY','http://192.168.1.94:9000').strip()
 tmdb_opener=urllib.request.build_opener(urllib.request.ProxyHandler({'https':tmdb_proxy} if tmdb_proxy else {}),NoRedirect())
+budget=threading.local()
 def fetch(url,headers=None):
+ remaining=getattr(budget,'end',time.monotonic()+15)-time.monotonic()
+ if remaining<=0:raise TimeoutError('Search budget')
  active=tmdb_opener if urllib.parse.urlsplit(url).hostname=='api.themoviedb.org' else opener
- with active.open(urllib.request.Request(url,headers=headers or {}),timeout=15) as r:
+ with active.open(urllib.request.Request(url,headers=headers or {}),timeout=min(15,remaining)) as r:
   b=r.read(8*1024*1024+1)
   if len(b)>8*1024*1024: raise ValueError('response too large')
   return b
@@ -48,9 +51,6 @@ def store_aliases(c,key,data):
 def variants(q,title):
  title=title or ''
  key=q.get('tmdbid','') if is_movie(q) else q.get('tvdbid','')
- if not key and not is_movie(q) and SK:
-  matches=[r for r in series_rows() if norm(r.get('title',''))==norm(q.get('q',''))]
-  if len(matches)==1:key=str(matches[0].get('tvdbId',''))
  if key and is_movie(q):key='movie:'+key
  with closing(database()) as c,c:
   c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
@@ -105,7 +105,7 @@ def movie_id(q):
  if re.fullmatch(r'[1-9][0-9]{0,11}',tid):return tid
  imdb=q.get('imdbid','').removeprefix('tt')
  if re.fullmatch(r'[0-9]{1,12}',imdb):
-  found=json.loads(fetch('https://api.themoviedb.org/3/find/tt'+imdb+'?external_source=imdb_id',{'Authorization':'Bearer '+TK})).get('movie_results',[])
+  found=json.loads(fetch('https://api.themoviedb.org/3/find/tt'+imdb.zfill(7)+'?external_source=imdb_id',{'Authorization':'Bearer '+TK})).get('movie_results',[])
   if len(found)==1:return str(int(found[0]['id']))
   return None
  if not RK:return None
@@ -127,7 +127,7 @@ def resolve_movie(q,cfg=None):
   manual=c.execute('SELECT title FROM overrides WHERE id=?',(key,)).fetchone()
   if manual:return manual[0]
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(key,)).fetchone()
-  if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
+  if row and c.execute('SELECT 1 FROM aliases WHERE id=?',(key,)).fetchone() and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1);return row[0] or None
   if not TK:return None
   bump(cache_misses=1)
@@ -135,6 +135,8 @@ def resolve_movie(q,cfg=None):
   title=data.get('title','')
   title=title if re.search('[А-Яа-яЁё]',title) else ''
   store_aliases(c,key,data)
+  year=str(data.get('release_date',''))[:4]
+  if year.isdigit():c.execute('INSERT OR REPLACE INTO media_year VALUES(?,?)',(key,year))
   c.execute('INSERT OR REPLACE INTO titles VALUES(?,?,?)',(key,title,time.time()))
   return title or None
 
@@ -147,8 +149,10 @@ def resolve(q,cfg=None):
  if is_movie(q):return resolve_movie(q,cfg)
  with closing(sqlite3.connect(DB)) as c, c:
   c.execute('CREATE TABLE IF NOT EXISTS titles (id TEXT PRIMARY KEY, title TEXT, ts REAL)')
+  c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
   vid=q.get('tvdbid',''); term=q.get('q','')
   if not vid:
+   if not SK:return None
    rows=series_rows()
    matches=[r for r in rows if norm(r.get('title',''))==norm(term) or (q.get('imdbid') and str(r.get('imdbId','')).removeprefix('tt').lstrip('0')==q['imdbid'].removeprefix('tt').lstrip('0'))]
    if len(matches)!=1: return None
@@ -159,7 +163,7 @@ def resolve(q,cfg=None):
   manual=c.execute('SELECT title FROM overrides WHERE id=?',(vid,)).fetchone()
   if manual:return manual[0]
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(vid,)).fetchone()
-  if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
+  if row and c.execute('SELECT 1 FROM aliases WHERE id=?',(vid,)).fetchone() and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1); log.info('Title cache hit'); return row[0] or None
   bump(cache_misses=1); log.info('Title cache miss')
   if not TK:return None
@@ -195,6 +199,8 @@ def database():
  c=sqlite3.connect(DB,timeout=10)
  c.execute('CREATE TABLE IF NOT EXISTS titles(id TEXT PRIMARY KEY,title TEXT,ts REAL)')
  c.execute('CREATE TABLE IF NOT EXISTS overrides(id TEXT PRIMARY KEY,title TEXT)')
+ c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
+ c.execute('CREATE TABLE IF NOT EXISTS media_year(id TEXT PRIMARY KEY,year TEXT)')
  c.execute('CREATE TABLE IF NOT EXISTS searches(t REAL,idx TEXT,q TEXT,ru TEXT,original INTEGER,russian INTEGER,ms INTEGER,error TEXT)')
  return c
 
@@ -273,6 +279,7 @@ class Handler(BaseHTTPRequestHandler):
     bump(searches=1)
     log.info('Search indexer=%s',idx)
     try:
+     budget.end=start+30
      cfg=settings()
      with ThreadPoolExecutor(max_workers=1) as pool:
       pending=pool.submit(upstream,idx,dict(q))
@@ -283,10 +290,15 @@ class Handler(BaseHTTPRequestHandler):
       finally:original=pending.result()
      n=count(original); bump(original_results=n)
      for variant in variants(lookup,title) if cfg['translation'] else []:
+      if time.monotonic()>=budget.end:break
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=variant
       if is_movie(q) and not q.get('year'):
        year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?$',q.get('q',''))
        if year:translated['q']=variant+' '+year[1]
+       elif lookup.get('tmdbid'):
+        with closing(database()) as c:
+         row=c.execute('SELECT year FROM media_year WHERE id=?',('movie:'+lookup['tmdbid'],)).fetchone()
+        if row:translated['q']=variant+' '+row[0]
       log.info('Russian query indexer=%s',idx)
       before=count(original)
       russian=upstream(idx,translated); rn+=count(russian)
@@ -306,8 +318,10 @@ class Handler(BaseHTTPRequestHandler):
    bump(errors=1); log.warning('Upstream HTTP %s',e.code); self.reply(e.code,b'Upstream HTTP error')
   except Exception as e:
    bump(errors=1); log.warning('Upstream failure: %s',type(e).__name__); self.reply(502,b'Upstream unavailable')
-  finally: slots.release()
+  finally:
+   if hasattr(budget,'end'):del budget.end
+   slots.release()
 if __name__=='__main__':
- if not all((PK,TK,KEY)) or not (SK or RK): raise SystemExit('Configure Prowlarr, TMDB, proxy and Sonarr or Radarr keys')
+ if not all((PK,KEY)) or not (SK or RK): raise SystemExit('Configure Prowlarr, TMDB, proxy and Sonarr or Radarr keys')
  log.info('Russian Search Proxy %s started; TMDB proxy=%s',VERSION,bool(tmdb_proxy))
  ThreadingHTTPServer(('0.0.0.0',8090),Handler).serve_forever()
