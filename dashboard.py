@@ -662,6 +662,8 @@ class Handler60(Handler51):
      if not isinstance(ids,list) or not 1<=len(ids)<=200 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
      req['ids']=sorted(set(ids))
    if d['action']=='srp_sync':
+    if d.get('target','sonarr') not in ('sonarr','radarr'):raise ValueError()
+    if d.get('target')=='radarr':req['target']='radarr'
     if d.get('operation') not in ('preview','apply'):raise ValueError()
     req['operation']=d['operation']
     if req['operation']=='apply':
