@@ -2,7 +2,7 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.1'
+UPDATER_VERSION='8.2'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status') else 0o600)
@@ -438,6 +438,54 @@ def config81_public(values):
   try:urls.update(config81_validate({k:values.get(k,'')}))
   except ValueError:pass
  return {'urls':urls,'keys':{k:bool(values.get(k)) for k in CONFIG81_KEYS}}
+
+def rotation82_base():
+ import ipaddress
+ raw=subprocess.check_output(['docker','inspect','--format','{{json .NetworkSettings.Ports}}',SRP_CONTAINER],timeout=5,text=True)
+ ports=json.loads(raw).get('8090/tcp') or []
+ b=next(x for x in ports if ipaddress.ip_address(x['HostIp']).version==4 and not ipaddress.ip_address(x['HostIp']).is_unspecified)
+ return 'http://'+str(ipaddress.ip_address(b['HostIp']))+':'+str(int(b['HostPort']))
+def rotation82_api(config,path,body=None):
+ import urllib.request
+ class NoRedirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self,*a,**k):return None
+ base=config81_validate({'SONARR_URL':config['SONARR_URL']})['SONARR_URL']
+ op=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+ req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'X-Api-Key':config['SONARR_KEY'],'Content-Type':'application/json'},method='GET' if body is None else 'PUT')
+ with op.open(req,timeout=15) as r:
+  raw=r.read(4000001)
+  if len(raw)>4000000:raise ValueError()
+  return json.loads(raw) if raw else {}
+def rotation82_targets(rows,base,oldkey):
+ import re
+ from urllib.parse import urlsplit
+ p=urlsplit(base)
+ targets=[]
+ for row in rows:
+  if row.get('implementation')!='Torznab':continue
+  fields={f.get('name'):f.get('value') for f in row.get('fields',[])}
+  u=urlsplit(str(fields.get('baseUrl') or ''))
+  if (u.scheme,u.netloc)!=(p.scheme,p.netloc) or u.query or u.fragment or not re.fullmatch(r'/[1-9][0-9]*/?',u.path) or fields.get('apiPath')!='/api':continue
+  if fields.get('apiKey')!=oldkey:raise ValueError('Existing proxy key mismatch')
+  if type(row.get('id')) is not int or row['id']<=0:raise ValueError()
+  targets.append(row)
+ if len(targets)>200:raise ValueError()
+ return targets
+def rotation82_set(config,row,key):
+ import copy
+ obj=copy.deepcopy(row)
+ for f in obj['fields']:
+  if f.get('name')=='apiKey':f['value']=key
+ rotation82_api(config,'/api/v3/indexer/'+str(obj['id']),obj)
+ actual=rotation82_api(config,'/api/v3/indexer/'+str(obj['id']))
+ if not any(f.get('name')=='apiKey' and f.get('value')==key for f in actual.get('fields',[])):raise RuntimeError()
+def rotation82_restore(config,rows,oldkey):
+ failed=0
+ for row in rows:
+  try:rotation82_set(config,row,oldkey)
+  except Exception:failed+=1
+ return failed
+
 def config81(d):
  result={'operation':d.get('operation')}
  try:
@@ -449,6 +497,12 @@ def config81(d):
    if path.is_symlink() or not path.is_file() or path.stat().st_size>65536:raise ValueError()
    old=path.read_bytes()
    expected=srp_version((SRP_DIR/'proxy.py').read_bytes())
+   rotating='PROXY_KEY' in changes and changes['PROXY_KEY']!=current.get('PROXY_KEY')
+   targets=[];attempted=[]
+   if rotating:
+    if any(k in changes and changes[k]!=current.get(k) for k in ('SONARR_URL','SONARR_KEY')):raise ValueError('Rotate separately from Sonarr connection changes')
+    targets=rotation82_targets(rotation82_api(current,'/api/v3/indexer'),rotation82_base(),current['PROXY_KEY'])
+    atomic(S/'srp-rotation.previous',json.dumps({'sonarr':{k:current[k] for k in ('SONARR_URL','SONARR_KEY')},'rows':targets,'old_key':current['PROXY_KEY']}).encode())
    atomic(S/'srp-env.previous',old)
    atomic(path,config81_merge(old,changes))
    try:
@@ -458,12 +512,16 @@ def config81(d):
     if any(actual.get(k)!=v for k,v in changes.items()):raise RuntimeError()
     checks=json.loads(subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',CONFIG81_CHECK],timeout=40,stderr=subprocess.DEVNULL,text=True))
     if not all(checks.get(k) is True for k in ('prowlarr','sonarr','tmdb')):raise RuntimeError()
-    current=actual;result['checks']=checks;result['message']='saved'
+    for row in targets:
+     attempted.append(row)
+     rotation82_set(actual,row,changes['PROXY_KEY'])
+    current=actual;result['checks']=checks;result['message']='saved';result['rotated']=len(targets)
    except Exception:
     atomic(path,old)
     try:
      srp_compose('up','-d','--no-build','--force-recreate');srp_health(expected)
-     result['message']='restored'
+     failed=rotation82_restore(current,attempted,current['PROXY_KEY']) if attempted else 0
+     result['message']='recovery_failed' if failed else 'restored';result['rollback_failed']=failed
     except Exception:result['message']='recovery_failed'
   elif d.get('operation')=='test':
    result['checks']=json.loads(subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',CONFIG81_CHECK],timeout=40,stderr=subprocess.DEVNULL,text=True))
