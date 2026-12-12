@@ -62,16 +62,18 @@ def variants(q,title):
   v=v.strip()
   if 0<len(v)<=200 and v.casefold() not in seen:
    seen.add(v.casefold());out.append(v)
- return out[:2]
+ return out
 
-DEFAULT_SETTINGS={'translation':True,'cache_hours':168,'result_limit':500}
+DEFAULT_SETTINGS={'translation':True,'cache_hours':168,'result_limit':500,'strategy':'fallback','max_variants':2,'budget_seconds':30}
+STRATEGIES=('original','fallback','combined','russian')
 def settings():
  with closing(database()) as c,c:
   c.execute('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)')
   row=c.execute('SELECT value FROM settings WHERE id=1').fetchone()
   return dict(DEFAULT_SETTINGS,**json.loads(row[0])) if row else dict(DEFAULT_SETTINGS)
 def save_settings(d):
- v={k:d.get(k) for k in DEFAULT_SETTINGS}
+ v=dict(settings(),**{k:d[k] for k in DEFAULT_SETTINGS if k in d})
+ if v['strategy'] not in STRATEGIES or type(v['max_variants']) is not int or not 1<=v['max_variants']<=4 or type(v['budget_seconds']) is not int or not 10<=v['budget_seconds']<=60:raise ValueError('Strategy')
  if type(v['translation']) is not bool or type(v['cache_hours']) is not int or not 1<=v['cache_hours']<=720 or type(v['result_limit']) is not int or not 10<=v['result_limit']<=500:raise ValueError('Settings')
  with closing(database()) as c,c:
   c.execute('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)')
@@ -211,8 +213,28 @@ def record(idx,q,ru,n,rn,start,error):
    c.execute('DELETE FROM searches WHERE rowid NOT IN (SELECT rowid FROM searches ORDER BY rowid DESC LIMIT 1000)')
  except sqlite3.Error:log.warning('History write failed')
 
+def indexer_settings(idx):
+ cfg=settings()
+ with closing(database()) as c,c:
+  c.execute('CREATE TABLE IF NOT EXISTS indexer_settings(id TEXT PRIMARY KEY,value TEXT)')
+  row=c.execute('SELECT value FROM indexer_settings WHERE id=?',(idx,)).fetchone()
+  if row:cfg.update(json.loads(row[0]))
+ return cfg
+
 def admin(d):
  a=d.get('action')
+ if a=='indexer_settings':
+  idx=str(d.get('id',''))
+  if not re.fullmatch('[1-9][0-9]{0,11}',idx):raise ValueError('Indexer ID')
+  return {'settings':indexer_settings(idx)}
+ if a=='save_indexer_settings':
+  idx=str(d.get('id','')); strategy=d.get('strategy')
+  if not re.fullmatch('[1-9][0-9]{0,11}',idx) or strategy not in (*STRATEGIES,'inherit'):raise ValueError('Indexer settings')
+  with closing(database()) as c,c:
+   c.execute('CREATE TABLE IF NOT EXISTS indexer_settings(id TEXT PRIMARY KEY,value TEXT)')
+   if strategy=='inherit':c.execute('DELETE FROM indexer_settings WHERE id=?',(idx,))
+   else:c.execute('INSERT OR REPLACE INTO indexer_settings VALUES(?,?)',(idx,json.dumps({'strategy':strategy})))
+  return {'settings':indexer_settings(idx)}
  if a=='settings':return {'settings':settings(),'connections':{'prowlarr':bool(PK),'sonarr':bool(SK),'radarr':bool(RK),'tmdb':bool(TK),'proxy':bool(KEY),'tmdb_proxy':bool(tmdb_proxy)}}
  if a=='aliases':
   key=str(d.get('id','')); values=d.get('titles')
@@ -279,8 +301,9 @@ class Handler(BaseHTTPRequestHandler):
     bump(searches=1)
     log.info('Search indexer=%s',idx)
     try:
-     budget.end=start+30
-     cfg=settings()
+     cfg=indexer_settings(idx)
+     budget.end=start+cfg['budget_seconds']
+     if cfg['strategy']=='original':cfg['translation']=False
      with ThreadPoolExecutor(max_workers=1) as pool:
       pending=pool.submit(upstream,idx,dict(q))
       try:
@@ -289,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
        except Exception as e:log.warning('Title lookup failed: %s',type(e).__name__)
       finally:original=pending.result()
      n=count(original); bump(original_results=n)
-     for variant in variants(lookup,title) if cfg['translation'] else []:
+     for variant in variants(lookup,title)[:cfg['max_variants']] if cfg['translation'] else []:
       if time.monotonic()>=budget.end:break
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=variant
       if is_movie(q) and not q.get('year'):
@@ -302,10 +325,12 @@ class Handler(BaseHTTPRequestHandler):
       log.info('Russian query indexer=%s',idx)
       before=count(original)
       russian=upstream(idx,translated); rn+=count(russian)
+      if cfg['strategy']=='russian' and count(russian)>0:original=russian
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
       bump(translations=1,russian_results=count(russian))
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
-      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))) or count(original)>before:break
+      if cfg['strategy']=='russian' and count(russian)>0:break
+      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))) or (cfg['strategy']=='fallback' and count(original)>before):break
     except Exception as e:
      if original is None:raise
      error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
