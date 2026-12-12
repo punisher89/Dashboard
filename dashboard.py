@@ -622,6 +622,13 @@ class Handler60(Handler51):
     if req['operation']=='save_settings':
      if type(d.get('translation')) is not bool or type(d.get('cache_hours')) is not int or not 1<=d['cache_hours']<=720 or type(d.get('result_limit')) is not int or not 10<=d['result_limit']<=500:raise ValueError()
      req.update(translation=d['translation'],cache_hours=d['cache_hours'],result_limit=d['result_limit'])
+     if 'strategy' in d:
+      if d['strategy'] not in ('original','fallback','combined','russian'):raise ValueError()
+      req['strategy']=d['strategy']
+     for key,lo,hi in (('max_variants',1,4),('budget_seconds',10,60)):
+      if key in d:
+       if type(d[key]) is not int or not lo<=d[key]<=hi:raise ValueError()
+       req[key]=d[key]
     for k in ('id','title','season'):
      if k in d:
       if not isinstance(d[k],str) or len(d[k])>200:raise ValueError()
