@@ -7,9 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 P=os.environ.get('PROWLARR_URL','http://192.168.1.94:9696').rstrip('/')
 S=os.environ.get('SONARR_URL','http://192.168.1.94:8989').rstrip('/')
 PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.environ.get('TMDB_TOKEN',''); KEY=os.environ.get('PROXY_KEY','')
+R=os.getenv('RADARR_URL','http://192.168.1.94:7878').rstrip('/'); RK=os.getenv('RADARR_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='1.3.2'
+VERSION='1.4'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
@@ -60,7 +61,58 @@ def series_rows():
   library_cache=(time.monotonic()+60,rows)
   return rows
 
+movie_lock=threading.Lock()
+movie_cache=(0,[])
+def movie_rows():
+ global movie_cache
+ with movie_lock:
+  if time.monotonic()<movie_cache[0]:return movie_cache[1]
+  rows=json.loads(fetch(R+'/api/v3/movie',{'X-Api-Key':RK}))
+  if not isinstance(rows,list):raise ValueError('Invalid movie list')
+  movie_cache=(time.monotonic()+60,rows)
+  return rows
+
+def movie_id(q):
+ tid=q.get('tmdbid','')
+ if re.fullmatch(r'[1-9][0-9]{0,11}',tid):return tid
+ imdb=q.get('imdbid','').removeprefix('tt')
+ if re.fullmatch(r'[0-9]{1,12}',imdb):
+  found=json.loads(fetch('https://api.themoviedb.org/3/find/tt'+imdb+'?external_source=imdb_id',{'Authorization':'Bearer '+TK})).get('movie_results',[])
+  if len(found)==1:return str(int(found[0]['id']))
+  return None
+ if not RK:return None
+ term=q.get('q',''); year=q.get('year','')
+ if not year:
+  m=re.fullmatch(r'(.*?)[ .(]+((?:19|20)[0-9]{2})\)?',term)
+  if m:term,year=m.groups()
+ if not term:return None
+ matches=[r for r in movie_rows() if norm(term) in (norm(r.get('title','')),norm(r.get('originalTitle',''))) and (not year or str(r.get('year'))==year)]
+ if len(matches)==1:return str(matches[0].get('tmdbId',''))
+ return None
+
+def resolve_movie(q,cfg=None):
+ if not TK:return None
+ tid=movie_id(q)
+ if not tid or not re.fullmatch(r'[1-9][0-9]{0,11}',tid):return None
+ key='movie:'+tid
+ with closing(database()) as c,c:
+  row=c.execute('SELECT title,ts FROM titles WHERE id=?',(key,)).fetchone()
+  if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
+   bump(cache_hits=1);return row[0] or None
+  bump(cache_misses=1)
+  data=json.loads(fetch('https://api.themoviedb.org/3/movie/'+tid+'?language=ru-RU',{'Authorization':'Bearer '+TK}))
+  title=data.get('title','')
+  title=title if re.search('[А-Яа-яЁё]',title) else ''
+  c.execute('INSERT OR REPLACE INTO titles VALUES(?,?,?)',(key,title,time.time()))
+  return title or None
+
+def is_movie(q):
+ if q.get('t')=='movie':return True
+ cats=q.get('cat','').split(',')
+ return q.get('t')=='search' and bool(cats) and all(c.isdigit() and 2000<=int(c)<3000 for c in cats)
+
 def resolve(q,cfg=None):
+ if is_movie(q):return resolve_movie(q,cfg)
  if not TK: return None
  with closing(sqlite3.connect(DB)) as c, c:
   c.execute('CREATE TABLE IF NOT EXISTS titles (id TEXT PRIMARY KEY, title TEXT, ts REAL)')
@@ -121,7 +173,7 @@ def record(idx,q,ru,n,rn,start,error):
 
 def admin(d):
  a=d.get('action')
- if a=='settings':return {'settings':settings(),'connections':{'prowlarr':bool(PK),'sonarr':bool(SK),'tmdb':bool(TK),'proxy':bool(KEY),'tmdb_proxy':bool(tmdb_proxy)}}
+ if a=='settings':return {'settings':settings(),'connections':{'prowlarr':bool(PK),'sonarr':bool(SK),'radarr':bool(RK),'tmdb':bool(TK),'proxy':bool(KEY),'tmdb_proxy':bool(tmdb_proxy)}}
  if a=='save_settings':return {'settings':save_settings(d)}
  if a=='overview':
   with closing(database()) as c,c:
@@ -175,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
   if not slots.acquire(False): return self.reply(503,b'Busy')
   try:
    idx=m[1]; start=time.monotonic(); original=None
-   if q.get('t') in ('tvsearch','search') and (q.get('q') or q.get('tvdbid') or q.get('imdbid')) and q.get('offset','0')=='0':
+   if q.get('t') in ('tvsearch','search','movie') and (q.get('q') or q.get('tvdbid') or q.get('imdbid') or q.get('tmdbid')) and q.get('offset','0')=='0':
     n=rn=0;title=None;error=''
     bump(searches=1)
     log.info('Search indexer=%s',idx)
@@ -188,6 +240,33 @@ class Handler(BaseHTTPRequestHandler):
      n=count(original); bump(original_results=n)
      if title and norm(title)!=norm(q.get('q','')):
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
+      if is_movie(q) and not q.get('year'):
+       year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?
+      log.info('Russian query indexer=%s',idx)
+      russian=upstream(idx,translated); rn=count(russian)
+      original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
+      bump(translations=1,russian_results=rn)
+      log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
+     else: log.info('Results original=%s; no distinct translation',n)
+    except Exception as e:
+     if original is None:raise
+     error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
+    record(idx,q.get('q',''),title or '',n,rn,start,error)
+    try: bump(returned_results=count(original))
+    except ET.ParseError: pass
+   if original is None:original=upstream(idx,q)
+   self.reply(200,original,'application/xml')
+  except urllib.error.HTTPError as e:
+   bump(errors=1); log.warning('Upstream HTTP %s',e.code); self.reply(e.code,b'Upstream HTTP error')
+  except Exception as e:
+   bump(errors=1); log.warning('Upstream failure: %s',type(e).__name__); self.reply(502,b'Upstream unavailable')
+  finally: slots.release()
+if __name__=='__main__':
+ if not all((PK,TK,KEY)) or not (SK or RK): raise SystemExit('Configure Prowlarr, TMDB, proxy and Sonarr or Radarr keys')
+ log.info('Russian Search Proxy %s started; TMDB proxy=%s',VERSION,bool(tmdb_proxy))
+ ThreadingHTTPServer(('0.0.0.0',8090),Handler).serve_forever()
+,q.get('q',''))
+       if year:translated['q']=title+' '+year[1]
       log.info('Russian query indexer=%s',idx)
       russian=upstream(idx,translated); rn=count(russian)
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
