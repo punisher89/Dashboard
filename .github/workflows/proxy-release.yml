@@ -2,7 +2,7 @@ name: Russian Search Proxy release
 on:
   push:
     branches: [main]
-    paths: ['russian-search/VERSION']
+    paths: ['russian-search/VERSION', '.github/workflows/proxy-release.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -26,7 +26,9 @@ jobs:
           python3 -m py_compile proxy.py
           python3 -m unittest -v test_proxy
           sh -n update.sh
+          cp .env.example .env
           docker compose --env-file .env.example config --quiet
+          rm .env
           name="sonarr-russian-proxy-$v.zip"
           zip "$name" proxy.py Dockerfile compose.yaml .env.example README.txt update.sh test_proxy.py
           unzip -t "$name"
