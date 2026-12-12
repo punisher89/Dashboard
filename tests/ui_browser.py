@@ -41,6 +41,9 @@ try:
       d=r.request.post_data_json;requests.append(d)
       if d.get('operation') in ('settings','save_settings'):
        state['admin']={'t':time.time()+1,'operation':d['operation'],'data':{'settings':{'translation':d.get('translation',True),'cache_hours':d.get('cache_hours',168),'result_limit':d.get('result_limit',500),'strategy':d.get('strategy','fallback'),'max_variants':d.get('max_variants',2),'budget_seconds':d.get('budget_seconds',30),'lookup_seconds':d.get('lookup_seconds',0),'result_cache_seconds':d.get('result_cache_seconds',0),'indexer_parallelism':d.get('indexer_parallelism',4),'movie_strategy':d.get('movie_strategy','inherit'),'tv_strategy':d.get('tv_strategy','inherit')}}}
+       if state.get('legacy'):
+        for key in ('lookup_seconds','result_cache_seconds','indexer_parallelism','movie_strategy','tv_strategy'):
+         state['admin']['data']['settings'].pop(key,None)
       if d.get('operation')=='compare':
        state['admin']={'t':time.time()+1,'operation':'compare','data':{'original':1,'russian':2,'title':'Шоу','unique':2,'extra':1,'ms':70,'timings':{'original':15,'lookup':10,'russian':45}}}
      state['stats']={'performance':{'services':{'tmdb':{'samples':10,'p50_ms':15,'p95_ms':50}},'cache_hits':3,'shared_requests':2}}
@@ -130,6 +133,15 @@ try:
    assert state['media_action']['hash']=='1'*40
    with page.expect_download() as download:page.get_by_role('button',name='CSV инцидентов').click()
    assert download.value.suggested_filename=='dashboard-incidents.csv'
+   state['legacy']=True
+   page.locator('#nav').get_by_text('Russian Search',exact=True).click()
+   page.locator('#srp80Load').click()
+   expect(page.locator('#srp80State')).to_have_text('Настройки загружены',timeout=10000)
+   expect(page.locator('#srp20Fields')).to_be_visible()
+   expect(page.locator('#srpAdvanced')).to_be_hidden()
+   page.locator('#srp80Save').click()
+   expect(page.locator('#srp80State')).to_have_text('Сохранено',timeout=10000)
+   assert 'result_cache_seconds' not in requests[-1]
    assert not errors,errors
    page.screenshot(path=f'/tmp/dashboard-{width}.png',full_page=True)
    page.close()

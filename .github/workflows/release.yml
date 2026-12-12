@@ -40,7 +40,22 @@ jobs:
           python3 -m unittest discover -s russian-search -v
       - name: Real Docker proxy lifecycle
         if: ${{ hashFiles('tests/srp_lifecycle.py') != '' }}
-        run: sudo python3 -u tests/srp_lifecycle.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          candidate="sonarr-russian-proxy-$(cat russian-search/VERSION).zip"
+          previous=$(grep -E '^sonarr-russian-proxy-[0-9]+\.[0-9]+(\.[0-9]+)?\.zip$' <<< "$assets" | sort -V | tail -1 || true)
+          if [[ -n "$previous" && "$previous" != "$candidate" ]]; then
+            baseline_dir=$(mktemp -d)
+            gh release download "$tag" --dir "$baseline_dir" --pattern "$previous" --pattern "$previous.sha256"
+            (cd "$baseline_dir" && sha256sum -c "$previous.sha256" && unzip -p "$previous" proxy.py > baseline.py)
+            sudo env SRP_BASELINE="$baseline_dir/baseline.py" python3 -u tests/srp_lifecycle.py
+          else
+            sudo python3 -u tests/srp_lifecycle.py
+          fi
       - name: Browser UI tests
         if: ${{ hashFiles('tests/ui_browser.py') != '' }}
         run: |
@@ -88,7 +103,22 @@ jobs:
           proxy_version=$(cat russian-search/VERSION)
           [[ "$proxy_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
           asset="sonarr-russian-proxy-$proxy_version.zip"
-          gh release download "$tag" --pattern "$asset" --pattern "$asset.sha256"
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          if grep -Fxq "$asset" <<< "$assets"; then
+            gh release download "$tag" --pattern "$asset" --pattern "$asset.sha256"
+          else
+            (
+              cd russian-search
+              python3 -c 'import proxy,sys; assert proxy.VERSION == sys.argv[1]' "$proxy_version"
+              sh -n update.sh
+              compose_dir=$(mktemp -d)
+              cp compose.yaml "$compose_dir/compose.yaml"
+              cp .env.example "$compose_dir/.env"
+              docker compose --project-directory "$compose_dir" -f "$compose_dir/compose.yaml" config --quiet
+              zip "../$asset" proxy.py Dockerfile compose.yaml .env.example README.txt update.sh test_proxy.py
+            )
+            sha256sum "$asset" > "$asset.sha256"
+          fi
           sha256sum -c "$asset.sha256"
           unzip -t "$asset"
           proxy_assets=("$asset" "$asset.sha256")

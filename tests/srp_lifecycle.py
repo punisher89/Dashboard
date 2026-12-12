@@ -44,9 +44,10 @@ def main():
     source=Path(__file__).resolve().parents[1]/'russian-search'
     candidate=(source/'proxy.py').read_bytes()
     target=updater.srp_version(candidate)
-    baseline='0.0.1'
+    previous=os.environ.get('SRP_BASELINE')
+    old=Path(previous).read_bytes() if previous else re.sub(rb"^VERSION\s*=.*$",b"VERSION='0.0.1'",candidate,count=1,flags=re.M)
+    baseline=updater.srp_version(old)
     assert target!=baseline
-    old=re.sub(rb"^VERSION\s*=.*$",b"VERSION='0.0.1'",candidate,count=1,flags=re.M)
     with tempfile.TemporaryDirectory(prefix='srp-ci-') as tmp:
         root=Path(tmp); root.chmod(0o755)
         app=root/'app';app.mkdir()
@@ -85,10 +86,18 @@ def main():
             updater.srp_compose('up','-d','--build','--force-recreate')
             verify(baseline)
             assert json.loads(request('/admin',{'action':'override','id':'123','title':'Тестовый сериал'}))['ok']
+            previous_settings=request('/admin',{'action':'save_settings','cache_hours':24})
+            assert json.loads(previous_settings)['settings']['cache_hours']==24
             print('UPDATE',flush=True)
             with release_fixture(candidate,target):updater.srp_update64('install')
             assert status()['message']=='Update successful',status()
             verify(target);check_data()
+            settings=json.loads(request('/admin',{'action':'settings'}))['settings']
+            assert settings['cache_hours']==24
+            if 'lookup_seconds' in settings:
+                assert settings['lookup_seconds']==0 and settings['result_cache_seconds']==0
+                tuned=request('/admin',{'action':'save_settings','lookup_seconds':3,'result_cache_seconds':15})
+                assert json.loads(tuned)['settings']['result_cache_seconds']==15
             health_state,instance=updater.checked88()
             assert health_state=='ok' and instance
             print('HEALTH AFTER RESTART',flush=True)
@@ -117,6 +126,7 @@ def main():
             updater.srp_update64('rollback')
             assert status()['message']=='Rollback successful',status()
             verify(baseline);check_data()
+            assert json.loads(request('/admin',{'action':'settings'}))['settings']['cache_hours']==24
             print('BAD CHECKSUM',flush=True)
             with release_fixture(candidate,target,True):updater.srp_update64('install')
             assert status()['message']=='Error: ValueError',status()

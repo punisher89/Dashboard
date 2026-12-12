@@ -42,6 +42,10 @@ jobs:
         run: |
           set -euo pipefail
           tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$tag" != "v$(cat VERSION)" ]]; then
+            echo "Dashboard release for this commit will include the proxy archive."
+            exit 0
+          fi
           cd russian-search
           if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$PROXY_ASSET"; then
             echo "Asset already exists; refusing to overwrite"
