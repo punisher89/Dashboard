@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='7.0'
+UPDATER_VERSION='7.1'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -258,6 +258,87 @@ def srp_auto64():
  except (OSError,ValueError):last=0
  if time.time()-last>=3600:srp_update64('check')
 
+
+# Sonarr indexer provisioning: credentials stay inside the existing proxy container.
+SYNC71_CODE=r"""
+import os,json,sys,urllib.request,urllib.parse,urllib.error,copy
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs):return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+def api(base,key,path,body=None):
+ req=urllib.request.Request(base.rstrip('/')+path,data=None if body is None else json.dumps(body).encode(),headers={'X-Api-Key':key,'Content-Type':'application/json'})
+ with opener.open(req,timeout=12) as r:
+  raw=r.read(4000001)
+  if len(raw)>4000000:raise ValueError('Response limit')
+  return json.loads(raw) if raw else {}
+def field(row,name):
+ return next((f.get('value') for f in row.get('fields',[]) if f.get('name')==name),None)
+def sync(call,base,key,selected=None):
+ from urllib.parse import urlsplit
+ def normalized(url):
+  p=urlsplit(str(url or ''))
+  return (p.scheme.lower(),p.netloc.lower(),p.path.rstrip('/'))
+ existing=call('sonarr','/api/v3/indexer')
+ sources=call('prowlarr','/api/v1/indexer')
+ schema=next((x for x in call('sonarr','/api/v3/indexer/schema') if x.get('implementation')=='Torznab'),None)
+ if not schema:raise ValueError('Torznab schema unavailable')
+ rows=[]
+ for src in sources:
+  idx=src.get('id')
+  if type(idx) is not int or idx<=0 or not src.get('enable') or str(src.get('protocol','')).lower()!='torrent':continue
+  caps=src.get('capabilities') or {}
+  categories=[x['id'] for x in caps.get('categories',[]) if isinstance(x,dict) and type(x.get('id')) is int and 5000<=x['id']<6000]
+  if not categories:continue
+  url=base.rstrip('/')+'/'+str(idx)
+  name='Russian Search - '+str(src.get('name',idx))[:140]
+  present=any(normalized(field(x,'baseUrl'))==normalized(url) for x in existing)
+  conflict=any(str(x.get('name','')).casefold()==name.casefold() for x in existing)
+  row={'id':idx,'name':name,'categories':sorted(set(categories)),'state':'connected' if present else 'conflict' if conflict else 'ready'}
+  rows.append(row)
+  if selected is None or idx not in selected or row['state']!='ready':continue
+  obj=copy.deepcopy(schema);obj.pop('id',None)
+  obj.update(name=name,enableRss=False,enableAutomaticSearch=False,enableInteractiveSearch=True,priority=25,tags=[])
+  values={'baseUrl':url,'apiPath':'/api','apiKey':key,'categories':row['categories']}
+  names={x.get('name') for x in obj.get('fields',[])}
+  if not set(values)<=names:row['state']='schema_error';continue
+  for f in obj['fields']:
+   if f.get('name') in values:f['value']=values[f['name']]
+  try:
+   call('sonarr','/api/v3/indexer',obj)
+   row['state']='created';existing.append(obj)
+  except urllib.error.HTTPError as ex:row['state']='http_'+str(ex.code)
+  except Exception:row['state']='failed'
+ return rows
+if __name__=='__main__':
+ try:
+  d=json.loads(sys.argv[1])
+  def call(service,path,body=None):
+   prefix='SONARR' if service=='sonarr' else 'PROWLARR'
+   return api(os.environ[prefix+'_URL'],os.environ[prefix+'_KEY'],path,body)
+  print(json.dumps({'rows':sync(call,d['base'],os.environ['PROXY_KEY'],d.get('ids'))}))
+ except Exception as ex:print(json.dumps({'error':type(ex).__name__}))
+"""
+def sync71(d):
+ result={'t':time.time(),'operation':d.get('operation')}
+ try:
+  # Derive published LAN address from Docker, not browser input.
+  raw=subprocess.check_output(['docker','inspect','--format','{{json .NetworkSettings.Ports}}','sonarr-russian-search'],timeout=5,text=True)
+  ports=json.loads(raw).get('8090/tcp') or []
+  import ipaddress
+  binding=next(x for x in ports if ipaddress.ip_address(x['HostIp']).version==4 and not ipaddress.ip_address(x['HostIp']).is_unspecified)
+  base='http://'+str(ipaddress.ip_address(binding['HostIp']))+':'+str(int(binding['HostPort']))
+  payload={'base':base}
+  if d.get('operation')=='apply':
+   ids=d.get('ids')
+   if not isinstance(ids,list) or not 1<=len(ids)<=20 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
+   payload['ids']=ids
+  elif d.get('operation')!='preview':raise ValueError()
+  raw=subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',SYNC71_CODE,json.dumps(payload)],timeout=300,text=True,stderr=subprocess.DEVNULL)
+  result.update(json.loads(raw))
+ except Exception as ex:result['error']=type(ex).__name__
+ result['t']=time.time()
+ atomic(R/'sync71.status',json.dumps(result).encode())
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -267,10 +348,11 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
    elif d['action']=='srp_admin':srp63(d)
+   elif d['action']=='srp_sync':sync71(d)
    elif d['action']=='srp_update':
     if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
     srp_update64(d['operation'])
