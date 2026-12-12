@@ -497,7 +497,22 @@ def ci65_status():
  finally:ci65_lock.release()
 
 class Handler60(Handler51):
+ def observer87(self):
+  try:
+   raw=self.headers.get('Authorization','')
+   token=(ROOT/'observer.token').read_text().strip()
+   return bool(token) and raw.startswith('Basic ') and hmac.compare_digest(base64.b64decode(raw[6:],validate=True).decode(),'observer:'+token)
+  except Exception:return False
  def do_GET(self):
+  if self.observer87():
+   if urlsplit(self.path).path=='/api/history86':return self.reply(update_status54('history86.status'))
+   return self.reply({'error':'Observer: only /api/history86 is available'},403)
+  if urlsplit(self.path).path=='/api/audit87':
+   if not self.gate():return
+   with db() as c:
+    c.execute('CREATE TABLE IF NOT EXISTS audit87(t REAL,path TEXT)')
+    rows=c.execute('SELECT t,path FROM audit87 ORDER BY t DESC LIMIT 200').fetchall()
+   return self.reply({'events':rows})
   if urlsplit(self.path).path=='/api/history86':
    if not self.gate():return
    return self.reply(update_status54('history86.status'))
@@ -505,6 +520,14 @@ class Handler60(Handler51):
   if not self.gate():return
   return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status'),sync=update_status54('sync71.status'),sync_auto=update_status54('sync72.status'),config=update_status54('config81.status'),diagnostics=update_status54('diag83.status'),recovery=update_status54('recovery85.status')))
  def do_POST(self):
+  if self.observer87():return self.reply({'error':'Read only'},403)
+  if self.authorized():
+   path=urlsplit(self.path).path
+   if path in ('/api/srp60','/api/update51','/api/v50/action','/api/settings42','/api/check','/api/link','/api/restore','/api/profiles','/api/dns','/api/probe'):
+    with db() as c:
+     c.execute('CREATE TABLE IF NOT EXISTS audit87(t REAL,path TEXT)')
+     c.execute('INSERT INTO audit87 VALUES (?,?)',(time.time(),path))
+     c.execute('DELETE FROM audit87 WHERE t<?',(time.time()-30*86400,))
   if urlsplit(self.path).path!='/api/srp60':return super().do_POST()
   if not self.gate():return
   if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):return self.reply({'error':'Origin'},403)
