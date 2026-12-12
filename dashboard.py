@@ -581,6 +581,9 @@ class Handler60(Handler51):
   if self.observer87():
    if urlsplit(self.path).path=='/api/history86':return self.reply(update_status54('history86.status'))
    return self.reply({'error':'Observer: only /api/history86 is available'},403)
+  if urlsplit(self.path).path=='/api/media90':
+   if not self.gate():return
+   return self.reply(update_status54('media90.status'))
   if urlsplit(self.path).path=='/api/audit87':
    if not self.gate():return
    with db() as c:
