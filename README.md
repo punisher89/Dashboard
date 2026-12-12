@@ -231,3 +231,10 @@ RADARR_KEY=ваш_ключ_Radarr
 ## Russian Search Proxy 1.5 — альтернативные названия
 
 Нормализация Е/Ё и пунктуации при сопоставлении, русские альтернативные названия TMDB для RU/BY/KZ, транслитерация как резервный вариант. Не более двух дополнительных запросов; второй выполняется только при отсутствии результатов первого. Год фильма сохраняется. Ручные псевдонимы: POST /admin с X-Api-Key (PROXY_KEY), JSON action=aliases, id=TVDB ID или movie:TMDB ID, titles — массив до 10 строк. Интерфейс Dashboard для псевдонимов пока не добавлен. Старый кеш названий обновляется по TTL. Реальная проверка индексаторов необходима.
+
+
+## Russian Search Proxy 2.0 — объединённый цикл разработки
+
+SRP 2.0 development adds configurable search strategies (`original`, `fallback`, `combined`, `russian`), up to four title variants, a configurable 10–60 second search budget, per-indexer strategy overrides, Torznab capabilities passthrough at `/<indexer-id>/caps`, translated searches on non-zero offset pages, multi-key deduplication (GUID, link, Torznab infohash), bounded XML responses, JSON analytics at authenticated `POST /admin` action `analytics`, and CSV export at authenticated `GET /analytics.csv?apikey=...` (up to 1,000 rows). CSV text fields are prefixed to mitigate spreadsheet formula injection.
+
+Admin actions: `save_settings` accepts `strategy`, `max_variants` (1–4), `budget_seconds` (10–60), `translation`, `cache_hours` and `result_limit`; `save_indexer_settings` accepts indexer `id` and strategy (`inherit` removes override). `indexer_settings` reads effective settings. Capabilities are proxied from Prowlarr's indexer caps endpoint; this does not yet automatically rewrite unsupported search parameters. Per-indexer settings currently override strategy only. Dashboard visual controls, full Prowlarr indexer synchronization, live Sonarr/Radarr validation and performance measurements on ZimaOS remain pending. Version remains 1.5.1 until the complete 2.0 test and release gates pass.
