@@ -463,7 +463,7 @@ class Handler60(Handler51):
  def do_GET(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
-  return self.reply(read_agent('srp60.status'))
+  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status')))
  def do_POST(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_POST()
   if not self.gate():return
@@ -473,7 +473,7 @@ class Handler60(Handler51):
    n=int(self.headers.get('Content-Length',0))
    if not 0<n<=1024:raise ValueError()
    d=json.loads(self.rfile.read(n))
-   if d.get('action') not in ('start','stop','restart') or d.get('confirm') is not True:raise ValueError()
+   if d.get('action') not in ('start','stop','restart','tmdb_check') or d.get('confirm') is not True:raise ValueError()
    atomic50('srp60.request',{'action':d['action'],'t':time.time()})
    return self.reply({'message':'Queued'})
   except Exception:return self.reply({'error':'Invalid request'},400)
