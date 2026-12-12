@@ -62,6 +62,14 @@ class Tests(unittest.TestCase):
    h.do_GET()
    self.assertEqual(h.reply.call_args.args[0],200)
    self.assertEqual(search.call_args.args[1],{'t':'movie','q':'Фильм 2020','cat':'2000'})
+ def test_alias_variants(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
+   proxy.admin({'action':'aliases','id':'123','titles':['Другое название']})
+   self.assertEqual(proxy.variants({'tvdbid':'123','q':'Original'},'Ёлки'),['Ёлки','Другое название'])
+   self.assertEqual(proxy.norm('Ёлки!'),proxy.norm('елки'))
+   self.assertEqual(proxy.transliterate('Фильм'),'film')
+ def test_tmdb_alias_filter(self):
+  self.assertEqual(proxy.aliases_from({'alternative_titles':{'titles':[{'iso_3166_1':'RU','title':'Фильм'},{'iso_3166_1':'US','title':'Movie'}]}}),['Фильм'])
  def test_route(self):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
