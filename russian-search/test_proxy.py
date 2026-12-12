@@ -12,4 +12,12 @@ class Tests(unittest.TestCase):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
    proxy.fetch('https://api.themoviedb.org/3/configuration');proxy.fetch('http://192.168.1.94:8989/api/v3/series');self.assertEqual(t.open.call_count,1);self.assertEqual(l.open.call_count,1)
+ def test_settings(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'):
+   self.assertEqual(proxy.settings(),proxy.DEFAULT_SETTINGS)
+   v={'translation':False,'cache_hours':24,'result_limit':100}
+   self.assertEqual(proxy.admin(dict(v,action='save_settings'))['settings'],v)
+   self.assertEqual(proxy.admin({'action':'settings'})['settings'],v)
+   with self.assertRaises(ValueError):proxy.save_settings(dict(v,cache_hours=0))
+   self.assertEqual(proxy.settings(),v)
 if __name__=='__main__': unittest.main()
