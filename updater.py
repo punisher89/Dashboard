@@ -617,7 +617,7 @@ def diag84_chain(cfg,indexers):
  try:
   targets=rotation82_targets(indexers,rotation82_base(),cfg['PROXY_KEY'])
  except Exception:targets=[]
- for x in targets[:5]:
+ for x in [r for r in targets if any(r.get(k) is True for k in ('enableRss','enableAutomaticSearch','enableInteractiveSearch'))][:5]:
   fields={f.get('name'):f.get('value') for f in x.get('fields',[])}
   add(str(x.get('name','Indexer'))[:160]+' / Torznab caps',lambda:diag84_http(fields['baseUrl'].rstrip('/')+'/api?'+urlencode({'t':'caps','apikey':cfg['PROXY_KEY']}),xml=True))
  return rows
@@ -640,7 +640,10 @@ def diag83_tick(now=None,force=False):
  result={'checked':now}
  try:
   cfg=config81_read()
-  indexers=rotation82_api(cfg,'/api/v3/indexer')
+  try:indexers=rotation82_api(cfg,'/api/v3/indexer')
+  except Exception:
+   result['chain']=diag84_chain(cfg,[])
+   raise
   result['chain']=diag84_chain(cfg,indexers)
   statuses=rotation82_api(cfg,'/api/v3/indexerstatus')
   if not isinstance(indexers,list) or not isinstance(statuses,list):raise ValueError()
