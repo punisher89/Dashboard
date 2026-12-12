@@ -9,7 +9,7 @@ S=os.environ.get('SONARR_URL','http://192.168.1.94:8989').rstrip('/')
 PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.environ.get('TMDB_TOKEN',''); KEY=os.environ.get('PROXY_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='1.3'
+VERSION='1.3.1'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
@@ -64,8 +64,8 @@ def resolve(q):
   if manual:return manual[0]
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(vid,)).fetchone()
   if row and time.time()-row[1]<settings()['cache_hours']*3600:
-   bump(cache_hits=1); log.info('Cache hit TVDB=%s',vid); return row[0] or None
-  bump(cache_misses=1); log.info('Cache miss TVDB=%s',vid)
+   bump(cache_hits=1); log.info('Title cache hit'); return row[0] or None
+  bump(cache_misses=1); log.info('Title cache miss')
   headers={'Authorization':'Bearer '+TK}
   found=json.loads(fetch('https://api.themoviedb.org/3/find/'+vid+'?external_source=tvdb_id',headers)).get('tv_results',[])
   if len(found)!=1: return None
@@ -79,15 +79,19 @@ def upstream(idx,q):
 def merge(a,b,limit):
  x=ET.fromstring(a); y=ET.fromstring(b); ch=x.find('channel'); other=y.find('channel')
  if ch is None or other is None: return a
+ # Preserve channel metadata and original-first ordering in one pass.
  seen=set()
- for item in list(ch.findall('item'))+list(other.findall('item')):
-  key=item.findtext('guid') or item.findtext('link') or item.findtext('title')
-  if key in seen or len(seen)>=limit:
-   if item in list(ch): ch.remove(item)
-   continue
-  seen.add(key)
-  if item not in list(ch): ch.append(item)
- for e in ch.findall('{http://www.newznab.com/DTD/2010/feeds/attributes/}response')+ch.findall('{'+NS+'}response'): e.set('total',str(len(seen)))
+ selected=[]
+ for source in (ch,other):
+  for item in source.iterfind('item'):
+   if len(selected)>=limit:break
+   key=item.findtext('guid') or item.findtext('link') or item.findtext('title')
+   if key and key in seen:continue
+   if key:seen.add(key)
+   selected.append(item)
+  if len(selected)>=limit:break
+ ch[:]=[node for node in ch if node.tag!='item']+selected
+ for e in ch.findall('{http://www.newznab.com/DTD/2010/feeds/attributes/}response')+ch.findall('{'+NS+'}response'): e.set('total',str(len(selected)))
  return ET.tostring(x,encoding='utf-8',xml_declaration=True)
 def database():
  c=sqlite3.connect(DB,timeout=10)
@@ -162,13 +166,13 @@ class Handler(BaseHTTPRequestHandler):
    if q.get('t') in ('tvsearch','search') and (q.get('q') or q.get('tvdbid') or q.get('imdbid')) and q.get('offset','0')=='0':
     n=rn=0;title=None;error=''
     bump(searches=1)
-    log.info('Search indexer=%s q=%r season=%r episode=%r',idx,q.get('q',''),q.get('season'),q.get('ep'))
+    log.info('Search indexer=%s',idx)
     try:
      n=count(original); bump(original_results=n)
      cfg=settings(); title=resolve(q) if cfg['translation'] else None
      if title and norm(title)!=norm(q.get('q','')):
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
-      log.info('Russian query indexer=%s q=%r',idx,title)
+      log.info('Russian query indexer=%s',idx)
       russian=upstream(idx,translated); rn=count(russian)
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
       bump(translations=1,russian_results=rn)

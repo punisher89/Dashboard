@@ -5,6 +5,33 @@ class Tests(unittest.TestCase):
  def test_merge(self):
   a=b'<rss><channel><item><guid>1</guid></item></channel></rss>';b=b'<rss><channel><item><guid>1</guid></item><item><guid>2</guid></item></channel></rss>'
   self.assertEqual(proxy.count(proxy.merge(a,b,100)),2)
+ def test_merge_limits_and_metadata(self):
+  a=b'<rss xmlns:t="http://torznab.com/schemas/2015/feed"><channel><title>Channel</title><t:response total="99" offset="0"/><item><guid>1</guid></item><item><guid>1</guid></item><item><link>2</link></item></channel></rss>'
+  b=b'<rss><channel><item><link>2</link></item><item><title>3</title></item><item><guid>4</guid></item></channel></rss>'
+  result=proxy.ET.fromstring(proxy.merge(a,b,3)).find('channel')
+  self.assertEqual(result.findtext('title'),'Channel')
+  self.assertEqual(result.find('{'+proxy.NS+'}response').get('total'),'3')
+  self.assertEqual([item[0].text for item in result.findall('item')],['1','2','3'])
+  self.assertEqual(proxy.count(proxy.merge(a,b,1)),1)
+  self.assertEqual(proxy.merge(a,b'<rss/>',10),a)
+ def test_untitled_items_do_not_collapse(self):
+  a=b'<rss><channel><item><size>1</size></item></channel></rss>'
+  b=b'<rss><channel><item><size>2</size></item></channel></rss>'
+  self.assertEqual(proxy.count(proxy.merge(a,b,10)),2)
+ def test_search_privacy_and_episode(self):
+  from unittest.mock import Mock
+  handler=object.__new__(proxy.Handler)
+  handler.path='/12/api?t=tvsearch&q=PrivateShow&season=3&ep=1&tvdbid=987654&apikey=fixture'
+  handler.reply=Mock()
+  def rss(i):return ('<rss><channel><item><guid>%s</guid></item></channel></rss>'%i).encode()
+  with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'KEY','fixture'),patch.object(proxy,'TK','token'),patch.object(proxy,'upstream',side_effect=[rss(1),rss(2)]) as search,patch.object(proxy,'fetch',side_effect=[b'{"tv_results":[{"id":42}]}',json.dumps({'name':'Сериал'}).encode()]),self.assertLogs(proxy.log,level='INFO') as logs:
+   handler.do_GET()
+   self.assertEqual(handler.reply.call_args.args[0],200)
+   self.assertEqual(proxy.count(handler.reply.call_args.args[1]),2)
+   self.assertEqual(search.call_args.args[1],{'t':'tvsearch','q':'Сериал','season':'3','ep':'1'})
+   for text in ['PrivateShow','Сериал','987654','fixture','token']:
+    self.assertNotIn(text,str(logs.output))
+   self.assertEqual(proxy.admin({'action':'overview'})['history'][0][2:4],('PrivateShow','Сериал'))
  def test_cache(self):
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'TK','test'),patch.object(proxy,'fetch',side_effect=[json.dumps({'tv_results':[{'id':1}]}).encode(),json.dumps({'name':'Чернобыль'}).encode()]) as f:
    self.assertEqual(proxy.resolve({'tvdbid':'123'}),'Чернобыль');self.assertEqual(proxy.resolve({'tvdbid':'123'}),'Чернобыль');self.assertEqual(f.call_count,2)
