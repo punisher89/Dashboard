@@ -1212,6 +1212,16 @@ def media90_poll(rows,now):
  atomic(p,json.dumps(result).encode())
  return result
 
+
+def media90_command(args):
+ if len(args)!=2 or args[0]!='media-config':raise ValueError('Usage: media-config FILE')
+ p=pathlib.Path(args[1]);st=p.lstat()
+ if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077 or st.st_size>65536:raise ValueError('Unsafe input file')
+ rows=media90_validate(json.loads(p.read_text()))
+ atomic(S/'media90.json',json.dumps(rows).encode(),0o600)
+ (S/'media90.poll').unlink(missing_ok=True)
+ print('Media registry saved: '+str(len(rows)))
+
 def media90_tick():
  try:
   rows=media90_registry()
@@ -1228,6 +1238,8 @@ def main():
    if not recover87() and sys.argv[1:]==['recover']:raise SystemExit(1)
    return
   if sys.argv[1:]==['recover']:return
+  if sys.argv[1:2]==['media-config']:
+   media90_command(sys.argv[1:]);return
   if sys.argv[1:] and sys.argv[1].startswith('backup-'):
    backup_command87(sys.argv[1:]);return
   if len(sys.argv)>1 and sys.argv[1]=='stage':
