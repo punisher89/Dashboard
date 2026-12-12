@@ -463,7 +463,7 @@ class Handler60(Handler51):
  def do_GET(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
-  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status')))
+  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status')))
  def do_POST(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_POST()
   if not self.gate():return
@@ -473,12 +473,19 @@ class Handler60(Handler51):
    n=int(self.headers.get('Content-Length',0))
    if not 0<n<=4096:raise ValueError()
    d=json.loads(self.rfile.read(n))
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check') or d.get('confirm') is not True:raise ValueError()
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin') or d.get('confirm') is not True:raise ValueError()
    req={'action':d['action'],'t':time.time()}
    if d['action']=='title_check':
     title=d.get('title')
     if not isinstance(title,str) or not 0<len(title.strip())<=200 or any(ord(c)<32 or ord(c)==127 for c in title):raise ValueError()
     req['title']=title.strip()
+   if d['action']=='srp_admin':
+    if d.get('operation') not in ('overview','compare','delete','refresh','override','remove_override','logs'):raise ValueError()
+    req['operation']=d['operation']
+    for k in ('id','title','season'):
+     if k in d:
+      if not isinstance(d[k],str) or len(d[k])>200:raise ValueError()
+      req[k]=d[k]
    atomic50('srp60.request',req)
    return self.reply({'message':'Queued'})
   except Exception:return self.reply({'error':'Invalid request'},400)
