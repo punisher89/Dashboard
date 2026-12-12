@@ -1105,8 +1105,52 @@ def media90_registry():
  return media90_validate(json.loads(p.read_text()))
 def media90_public(rows):
  return [{k:r[k] for k in ('id','type','name','url','enabled')}|{'configured':bool(r['token'])} for r in rows]
+
+MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20'},'prowlarr':{'health':'/api/v1/system/status'},'jellyfin':{'health':'/System/Info'},'plex':{'health':'/identity'}}
+def media90_get(row,operation):
+ from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
+ class NoRedirect(HTTPRedirectHandler):
+  def redirect_request(self,*a,**kw):return None
+ row=media90_validate([row])[0]
+ if not row['enabled']:raise ValueError('Disabled')
+ path=MEDIA90_ROUTES[row['type']][operation]
+ headers={'Accept':'application/json'}
+ if row['type']=='plex':headers['X-Plex-Token']=row['token']
+ elif row['type']=='jellyfin':headers['X-Emby-Token']=row['token']
+ else:headers['X-Api-Key']=row['token']
+ with build_opener(ProxyHandler({}),NoRedirect()).open(Request(row['url']+path,headers=headers),timeout=4) as response:
+  raw=response.read(4194305)
+  if len(raw)>4194304:raise ValueError('Response limit')
+  return json.loads(raw)
+def media90_probe(row):
+ start=time.monotonic()
+ result={'id':row['id'],'state':'disabled'}
+ if not row['enabled']:return result
+ if row['type'] not in MEDIA90_ROUTES:return dict(result,state='unsupported')
+ try:
+  data=media90_get(row,'health')
+  if not isinstance(data,dict):raise ValueError('Invalid response')
+  result.update(state='ok',version=str(data.get('version',data.get('Version','')))[:40])
+ except Exception as ex:result.update(state='error',error=type(ex).__name__)
+ result['ms']=round((time.monotonic()-start)*1000)
+ return result
+def media90_poll(rows,now):
+ from concurrent.futures import ThreadPoolExecutor
+ # One bounded batch per minute, no background workers between timer runs.
+ p=S/'media90.poll'
+ try:old=json.loads(p.read_text())
+ except (OSError,ValueError):old={}
+ if 0<=now-old.get('t',0)<60:return old
+ with ThreadPoolExecutor(max_workers=4) as pool:
+  result={'t':now,'services':list(pool.map(media90_probe,rows))}
+ atomic(p,json.dumps(result).encode())
+ return result
+
 def media90_tick():
- try:state={'instances':media90_public(media90_registry()),'error':None}
+ try:
+  rows=media90_registry()
+  state={'instances':media90_public(rows),'error':None}
+  if rows:state.update(media90_poll(rows,time.time()))
  except Exception as ex:state={'instances':[],'error':type(ex).__name__}
  atomic(R/'media90.status',json.dumps(state).encode(),0o644)
 
