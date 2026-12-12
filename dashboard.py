@@ -459,8 +459,48 @@ class Handler51(HandlerPlus):
    atomic50('update51.request',{'action':d['action'],'t':time.time()});return self.reply({'message':'Запрос поставлен в очередь'})
   except Exception:return self.reply({'error':'Invalid request'},400)
 
+CI65_REPO='punisher89/Dashboard'
+CI65_WORKFLOWS=('tests.yml','release.yml','proxy-lifecycle.yml','proxy-release.yml')
+ci65_lock=threading.Lock()
+ci65_cache={}
+ci65_attempt=0
+def ci65_fetch(path):
+ url='https://api.github.com/repos/'+CI65_REPO+path
+ raw=subprocess.check_output(['curl','-q','-fsS','--max-time','8','--max-filesize','524288','--noproxy','*','-H','Accept: application/vnd.github+json','-H','User-Agent: VLESS-Dashboard-CI',url],timeout=10,stderr=subprocess.DEVNULL)
+ if len(raw)>524288:raise ValueError('Response too large')
+ return json.loads(raw)
+def ci65_workflow(name):
+ rows=ci65_fetch('/actions/workflows/'+name+'/runs?branch=main&per_page=1').get('workflow_runs',[])
+ if not rows:return {'workflow':name,'status':'not_found'}
+ r=rows[0];rid=r['id']
+ if type(rid) is not int or rid<=0:raise ValueError('Invalid run ID')
+ out={k:str(r.get(k) or '')[:100] for k in ('status','conclusion','created_at','updated_at','head_sha')}
+ out.update(workflow=name,id=rid)
+ try:
+  jobs=ci65_fetch('/actions/runs/'+str(rid)+'/jobs?per_page=20').get('jobs',[])
+  out['jobs']=[dict(name=str(j.get('name',''))[:150],status=str(j.get('status') or ''),conclusion=str(j.get('conclusion') or ''),steps=[{k:str(t.get(k) or '')[:150] for k in ('name','status','conclusion')} for t in (j.get('steps') or [])[:50]]) for j in jobs[:20]]
+ except Exception as ex:out['jobs_error']=type(ex).__name__
+ return out
+def ci65_status():
+ global ci65_attempt,ci65_cache
+ if not ci65_lock.acquire(False):return dict(ci65_cache,refreshing=True)
+ try:
+  if time.monotonic()-ci65_attempt<300 and ci65_cache:return ci65_cache
+  ci65_attempt=time.monotonic()
+  old={r['workflow']:r for r in ci65_cache.get('runs',[])}
+  def safe(name):
+   try:return ci65_workflow(name)
+   except Exception as ex:return dict(old.get(name,{'workflow':name,'status':'unknown'}),stale=True,error=type(ex).__name__)
+  with ThreadPoolExecutor(4) as pool:rows=list(pool.map(safe,CI65_WORKFLOWS))
+  ci65_cache={'checked':time.time(),'runs':rows}
+  return ci65_cache
+ finally:ci65_lock.release()
+
 class Handler60(Handler51):
  def do_GET(self):
+  if urlsplit(self.path).path=='/api/ci65':
+   if not self.gate():return
+   return self.reply(ci65_status())
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
   return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status')))
