@@ -21,6 +21,8 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+      - name: Test installation and rollback
+        run: python3 -m unittest discover -s tests -v
       - name: Validate and package
         shell: bash
         run: |
