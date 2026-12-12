@@ -241,7 +241,8 @@ class Handler(BaseHTTPRequestHandler):
      if title and norm(title)!=norm(q.get('q','')):
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
       if is_movie(q) and not q.get('year'):
-       year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?
+       year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?$',q.get('q',''))
+       if year:translated['q']=title+' '+year[1]
       log.info('Russian query indexer=%s',idx)
       russian=upstream(idx,translated); rn=count(russian)
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
