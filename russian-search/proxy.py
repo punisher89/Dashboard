@@ -10,7 +10,7 @@ PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.
 R=os.getenv('RADARR_URL','http://192.168.1.94:7878').rstrip('/'); RK=os.getenv('RADARR_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='1.5'
+VERSION='1.5.1'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
@@ -46,7 +46,7 @@ def store_aliases(c,key,data):
  c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
  c.execute('INSERT OR REPLACE INTO aliases VALUES(?,?)',(key,json.dumps(aliases_from(data))))
 def variants(q,title):
- if not title:return []
+ title=title or ''
  key=movie_id(q) if is_movie(q) else q.get('tvdbid','')
  if not key and not is_movie(q) and SK:
   matches=[r for r in series_rows() if norm(r.get('title',''))==norm(q.get('q',''))]
@@ -124,6 +124,8 @@ def resolve_movie(q,cfg=None):
  if not tid or not re.fullmatch(r'[1-9][0-9]{0,11}',tid):return None
  key='movie:'+tid
  with closing(database()) as c,c:
+  manual=c.execute('SELECT title FROM overrides WHERE id=?',(key,)).fetchone()
+  if manual:return manual[0]
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(key,)).fetchone()
   if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1);return row[0] or None
@@ -217,7 +219,7 @@ def admin(d):
    return {'version':VERSION,'history':c.execute('SELECT * FROM searches ORDER BY rowid DESC LIMIT 50').fetchall(),'indexers':c.execute('SELECT idx,count(*),sum(error!=\'\'),round(avg(ms)),sum(original),sum(russian) FROM searches GROUP BY idx').fetchall(),'cache':c.execute('SELECT * FROM titles ORDER BY ts DESC LIMIT 200').fetchall(),'overrides':c.execute('SELECT * FROM overrides ORDER BY id LIMIT 200').fetchall()}
  if a in ('delete','override','remove_override','refresh'):
   vid=str(d.get('id',''))
-  if not re.fullmatch('[0-9]{1,12}',vid):raise ValueError('TVDB ID')
+  if not re.fullmatch('(?:movie:)?[0-9]{1,12}',vid):raise ValueError('Media ID')
   with closing(database()) as c,c:
    if a in ('delete','refresh'):c.execute('DELETE FROM titles WHERE id=?',(vid,))
    elif a=='remove_override':c.execute('DELETE FROM overrides WHERE id=?',(vid,))
@@ -225,7 +227,7 @@ def admin(d):
     title=d.get('title','').strip()
     if not 0<len(title)<=200 or not re.search('[А-Яа-яЁё]',title):raise ValueError('Russian title')
     c.execute('INSERT OR REPLACE INTO overrides VALUES (?,?)',(vid,title))
-  return {'title':resolve({'tvdbid':vid})} if a=='refresh' else {'ok':True}
+  return {'title':resolve({'t':'movie','tmdbid':vid[6:]} if vid.startswith('movie:') else {'tvdbid':vid})} if a=='refresh' else {'ok':True}
  if a=='compare':
   idx=str(d.get('id','')); q=d.get('title','').strip(); season=str(d.get('season','')).strip()
   if not re.fullmatch('[0-9]{1,12}',idx) or not 0<len(q)<=200 or (season and not re.fullmatch('[0-9]{1,3}',season)):raise ValueError('Invalid search')
@@ -275,17 +277,18 @@ class Handler(BaseHTTPRequestHandler):
       try:title=resolve(q,cfg) if cfg['translation'] else None
       finally:original=pending.result()
      n=count(original); bump(original_results=n)
-     for variant in variants(q,title) if title else []:
+     for variant in variants(q,title) if cfg['translation'] else []:
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=variant
       if is_movie(q) and not q.get('year'):
        year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?$',q.get('q',''))
        if year:translated['q']=variant+' '+year[1]
       log.info('Russian query indexer=%s',idx)
+      before=count(original)
       russian=upstream(idx,translated); rn+=count(russian)
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
       bump(translations=1,russian_results=count(russian))
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
-      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))) or rn>0:break
+      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))) or count(original)>before:break
     except Exception as e:
      if original is None:raise
      error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
