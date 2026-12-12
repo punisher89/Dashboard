@@ -1121,6 +1121,15 @@ def media90_get(row,operation):
  with build_opener(ProxyHandler({}),NoRedirect()).open(Request(row['url']+path,headers=headers),timeout=4) as response:
   raw=response.read(4194305)
   if len(raw)>4194304:raise ValueError('Response limit')
+  if row['type']=='plex':
+   if raw.lstrip().startswith(b'{'):
+    data=json.loads(raw)
+    return data.get('MediaContainer',data)
+   import xml.etree.ElementTree as ET
+   if b'\x00' in raw or b'<!' in raw:raise ValueError('Unsafe XML')
+   root=ET.fromstring(raw)
+   if root.tag!='MediaContainer':raise ValueError('Invalid Plex response')
+   return dict(root.attrib)
   return json.loads(raw)
 
 def media90_library(row):
@@ -1165,7 +1174,20 @@ def media90_qbit(row):
   if response.read(64).strip()!=b'Ok.':raise ValueError('Login failed')
  with opener.open(Request(row['url']+'/api/v2/transfer/info',headers=headers),timeout=4) as response:
   data=json.loads(response.read(65536))
- return {k:max(0,int(data.get(k,0))) for k in ('dl_info_speed','up_info_speed','dl_info_data','up_info_data')}
+ result={k:max(0,int(data.get(k,0))) for k in ('dl_info_speed','up_info_speed','dl_info_data','up_info_data')}
+ try:
+  with opener.open(Request(row['url']+'/api/v2/torrents/info?limit=50&sort=added_on&reverse=true',headers=headers),timeout=4) as response:
+   raw=response.read(1048577)
+   if len(raw)>1048576:raise ValueError('Torrent response limit')
+   torrents=json.loads(raw)
+   if not isinstance(torrents,list):raise ValueError('Invalid torrents')
+   result['torrents']=[{'name':str(x.get('name',''))[:160],'state':str(x.get('state',''))[:40],'progress':max(0,min(1,float(x.get('progress',0)))),'eta':int(x.get('eta',0)),'ratio':float(x.get('ratio',0)),'dl_speed':max(0,int(x.get('dlspeed',0))),'up_speed':max(0,int(x.get('upspeed',0)))} for x in torrents[:50] if isinstance(x,dict)]
+ except Exception:result['torrent_error']='Torrent list unavailable'
+ finally:
+  try:
+   with opener.open(Request(row['url']+'/api/v2/auth/logout',data=b'',headers=headers),timeout=4) as response:response.read(64)
+  except Exception:pass
+ return result
 
 def media90_playback(row):
  sessions=media90_get(row,'sessions');libraries=media90_get(row,'libraries')
