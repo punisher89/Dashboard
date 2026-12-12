@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='6.2'
+UPDATER_VERSION='6.3'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -125,6 +125,24 @@ def title62(title):
  result['t']=time.time()
  atomic(R/'title62.status',json.dumps(result).encode())
 
+SRP63_CODE="import os,sys,urllib.request\nreq=urllib.request.Request('http://127.0.0.1:8090/admin',data=sys.argv[1].encode(),headers={'X-Api-Key':os.environ['PROXY_KEY'],'Content-Type':'application/json'})\nwith urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=65) as r:print(r.read(524288).decode())\n"
+def srp63(d):
+ a=d.get('operation')
+ result={'t':time.time(),'operation':a}
+ try:
+  if a=='logs':
+   raw=subprocess.check_output(['docker','logs','--tail','100','sonarr-russian-search'],timeout=8,stderr=subprocess.STDOUT,text=True)
+   result['data']={'logs':raw[-24000:]}
+  elif a in ('overview','compare','delete','refresh','override','remove_override'):
+   payload={k:d[k] for k in ('id','title','season') if k in d}
+   payload['action']=a
+   raw=subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',SRP63_CODE,json.dumps(payload)],timeout=70,text=True,stderr=subprocess.DEVNULL)
+   result['data']=json.loads(raw)
+  else:raise ValueError()
+ except Exception as ex:result['error']=type(ex).__name__
+ result['t']=time.time()
+ atomic(R/'srp63.status',json.dumps(result).encode())
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -134,9 +152,10 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
+   elif d['action']=='srp_admin':srp63(d)
    else:subprocess.check_output(['docker',d['action'],c],timeout=35,stderr=subprocess.DEVNULL)
    result['action']=d['action']
   result['state']=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',c],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
