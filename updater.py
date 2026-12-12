@@ -1106,7 +1106,7 @@ def media90_registry():
 def media90_public(rows):
  return [{k:r[k] for k in ('id','type','name','url','enabled')}|{'configured':bool(r['token'])} for r in rows]
 
-MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20'},'prowlarr':{'health':'/api/v1/system/status','indexers':'/api/v1/indexer'},'jellyfin':{'health':'/System/Info'},'plex':{'health':'/identity'}}
+MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20'},'prowlarr':{'health':'/api/v1/system/status','indexers':'/api/v1/indexer'},'jellyfin':{'health':'/System/Info','sessions':'/Sessions','libraries':'/Library/VirtualFolders'},'plex':{'health':'/identity','sessions':'/status/sessions','libraries':'/library/sections'}}
 def media90_get(row,operation):
  from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
  class NoRedirect(HTTPRedirectHandler):
@@ -1167,6 +1167,13 @@ def media90_qbit(row):
   data=json.loads(response.read(65536))
  return {k:max(0,int(data.get(k,0))) for k in ('dl_info_speed','up_info_speed','dl_info_data','up_info_data')}
 
+def media90_playback(row):
+ sessions=media90_get(row,'sessions');libraries=media90_get(row,'libraries')
+ if row['type']=='plex':
+  return {'active':int(sessions.get('size',0)),'libraries':int(libraries.get('size',0))}
+ if not isinstance(sessions,list) or not isinstance(libraries,list):raise ValueError('Invalid playback response')
+ active=[x for x in sessions if isinstance(x,dict) and x.get('NowPlayingItem')]
+ return {'active':len(active),'libraries':len(libraries),'transcoding':sum(bool(x.get('TranscodingInfo')) for x in active)}
 def media90_probe(row):
  start=time.monotonic()
  result={'id':row['id'],'state':'disabled'}
@@ -1183,6 +1190,9 @@ def media90_probe(row):
   result.update(state='ok',version=str(data.get('version',data.get('Version','')))[:40])
   if row['type'] in ('sonarr','radarr'):
    try:result['media']=media90_library(row);result['calendar']=media90_calendar(row)
+   except Exception as ex:result['media_error']=type(ex).__name__
+  if row['type'] in ('jellyfin','plex'):
+   try:result['playback']=media90_playback(row)
    except Exception as ex:result['media_error']=type(ex).__name__
   if row['type']=='prowlarr':
    try:result['indexers']=media90_indexers(row)
