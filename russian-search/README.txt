@@ -95,7 +95,7 @@ Dashboard → Russian Search → Обновления → Проверить →
 
 SRP 2.0: configurable strategies, per-indexer overrides, bounded title cache, CSV analytics, Sonarr/Radarr support. Dashboard source supports opt-in periodic synchronization for one selected target (Sonarr or Radarr); requires a corresponding Dashboard update. Configure RADARR_URL and RADARR_KEY in .env and recreate the proxy before using Radarr. Nonzero offset and incomplete Torznab pages retain upstream pagination rather than merging translated results. Network budgets are best-effort socket timeouts, not hard deadlines. Live installations require local validation.
 
-## Настройки поиска в ветке разработки
+## Настройки поиска в SRP 2.1
 
 Dashboard предлагает три профиля. Выбор заполняет поля, а кнопка «Сохранить» применяет значения.
 В расширенных настройках можно задать отдельные стратегии для фильмов и сериалов. Явная стратегия индексатора имеет приоритет. Бюджет подбора названия учитывает обращения к библиотеке и TMDB. Значение 0 использует общий бюджет.

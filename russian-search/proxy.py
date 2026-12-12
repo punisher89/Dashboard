@@ -11,7 +11,7 @@ PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.
 R=os.getenv('RADARR_URL','http://192.168.1.94:7878').rstrip('/'); RK=os.getenv('RADARR_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='2.0'
+VERSION='2.1'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
