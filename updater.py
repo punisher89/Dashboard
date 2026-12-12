@@ -1275,7 +1275,9 @@ def media90_apply():
   rows=media90_registry()
   row=d['instance']
   old=next((x for x in rows if x['id']==row['id']),None)
-  if old and not row.get('token'):row['token']=old['token']
+  if old and not row.get('token'):
+   if row['url'].rstrip('/')!=old['url'] or row['type']!=old['type']:raise ValueError('New endpoint requires explicit credentials')
+   row['token']=old['token']
   rows=media90_validate([x for x in rows if x['id']!=row['id']]+[row])
   atomic(S/'media90.json',json.dumps(rows).encode(),0o600)
   (S/'media90.poll').unlink(missing_ok=True)
