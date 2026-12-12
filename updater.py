@@ -106,8 +106,8 @@ def main():
   if not q.exists():
    github()
    if not (S/'auto-install').exists() or not (S/'stage.zip').exists() or not (S/'stage-version').exists():return
-  from github_updates import version
-  if version((S/'stage-version').read_text().strip())<=version((S/'version').read_text().strip() if (S/'version').exists() else '5.2'):return
+   from github_updates import version
+   if version((S/'stage-version').read_text().strip())<=version((S/'version').read_text().strip() if (S/'version').exists() else '5.2'):return
    d={'action':'install','t':time.time()}
   else:
    try:
