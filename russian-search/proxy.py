@@ -266,28 +266,3 @@ if __name__=='__main__':
  if not all((PK,TK,KEY)) or not (SK or RK): raise SystemExit('Configure Prowlarr, TMDB, proxy and Sonarr or Radarr keys')
  log.info('Russian Search Proxy %s started; TMDB proxy=%s',VERSION,bool(tmdb_proxy))
  ThreadingHTTPServer(('0.0.0.0',8090),Handler).serve_forever()
-,q.get('q',''))
-       if year:translated['q']=title+' '+year[1]
-      log.info('Russian query indexer=%s',idx)
-      russian=upstream(idx,translated); rn=count(russian)
-      original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
-      bump(translations=1,russian_results=rn)
-      log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
-     else: log.info('Results original=%s; no distinct translation',n)
-    except Exception as e:
-     if original is None:raise
-     error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
-    record(idx,q.get('q',''),title or '',n,rn,start,error)
-    try: bump(returned_results=count(original))
-    except ET.ParseError: pass
-   if original is None:original=upstream(idx,q)
-   self.reply(200,original,'application/xml')
-  except urllib.error.HTTPError as e:
-   bump(errors=1); log.warning('Upstream HTTP %s',e.code); self.reply(e.code,b'Upstream HTTP error')
-  except Exception as e:
-   bump(errors=1); log.warning('Upstream failure: %s',type(e).__name__); self.reply(502,b'Upstream unavailable')
-  finally: slots.release()
-if __name__=='__main__':
- if not all((PK,SK,TK,KEY)): raise SystemExit('Configure all four keys')
- log.info('Russian Search Proxy %s started; TMDB proxy=%s',VERSION,bool(tmdb_proxy))
- ThreadingHTTPServer(('0.0.0.0',8090),Handler).serve_forever()
