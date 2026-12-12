@@ -799,6 +799,7 @@ def history86_db():
  return db
 def torznab881(instance):
  try:
+  if not instance or running88()!=instance:return 'skipped'
   cfg=config81_read()
   targets=rotation82_targets(rotation82_api(cfg,'/api/v3/indexer'),rotation82_base(),cfg['PROXY_KEY'])
   targets=[r for r in targets if any(r.get(k) is True for k in ('enableRss','enableAutomaticSearch','enableInteractiveSearch'))][:1]
@@ -806,7 +807,7 @@ def torznab881(instance):
   from urllib.parse import urlencode
   fields={f.get('name'):f.get('value') for f in targets[0]['fields']}
   diag84_http(fields['baseUrl'].rstrip('/')+'/api?'+urlencode({'t':'caps','apikey':cfg['PROXY_KEY']}),xml=True)
-  return 'ok'
+  return 'ok' if running88()==instance else 'skipped'
  except Exception:return 'error'
 
 def incident881(d,now,state,instance,event):
@@ -822,7 +823,9 @@ def incident881(d,now,state,instance,event):
    if not row:return
    ident=row[0]
    if event in ('restarted','restart_failed','restart_pending'):
-    db.execute('INSERT OR IGNORE INTO attempts88 VALUES(?,?,?)',(ident,now,event))
+    db.execute('INSERT OR REPLACE INTO attempts88 VALUES(?,?,?)',(ident,now,event))
+   if event=='skipped':
+    db.execute("UPDATE attempts88 SET outcome='cancelled' WHERE incident=? AND t=? AND outcome='restart_pending'",(ident,now))
    if event in ('recovery_confirmed','recovery_failed','recovery_unknown') and d.get('attempts'):
     db.execute('UPDATE attempts88 SET outcome=? WHERE incident=? AND t=?',(event,ident,d['attempts'][-1]))
    db.execute('UPDATE incidents88 SET attempts=(SELECT count(*) FROM attempts88 WHERE incident=?) WHERE id=?',(ident,ident))
@@ -954,6 +957,7 @@ def recovery85_tick(now=None):
    if confirmed=='failed' and current==instance:
     d['attempts'].append(now);d['failures']=0;d['event']='restart_pending'
     recovery85_save(d)
+    incident881(d,now,state,instance,'restart_pending')
     try:
      if (R/'srp60.request').exists() or running88()!=instance:
       d['attempts'].pop()
