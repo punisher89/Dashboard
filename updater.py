@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='6.0'
+UPDATER_VERSION='6.1'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -94,6 +94,19 @@ def github(force=False,download=False):
   result['message']='GitHub check complete'
  except Exception as ex:result={'checked':time.time(),'message':'GitHub: '+type(ex).__name__}
  atomic(last,json.dumps(result).encode());atomic(R/'github52.status',json.dumps(result).encode());status(result['message']);return result.get('message')=='GitHub check complete' and data is not None
+TMDB61_CODE="import os,json,time,urllib.request,urllib.error,urllib.parse\nt=time.monotonic()\nout={}\nproxy=os.getenv('TMDB_PROXY','').strip()\ntoken=os.getenv('TMDB_TOKEN','').strip()\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n def redirect_request(self,*args,**kwargs):return None\ntry:\n if not proxy:out['state']='proxy_missing'\n elif urllib.parse.urlsplit(proxy).scheme!='http' or not urllib.parse.urlsplit(proxy).hostname:out['state']='proxy_invalid'\n elif not token:out['state']='token_missing'\n else:\n  op=urllib.request.build_opener(urllib.request.ProxyHandler({'https':proxy}),NoRedirect())\n  req=urllib.request.Request('https://api.themoviedb.org/3/configuration',headers={'Authorization':'Bearer '+token,'Accept':'application/json'})\n  try:\n   with op.open(req,timeout=12) as r:\n    out['http']=r.status\n    body=json.loads(r.read(262144))\n    out['state']='ok' if r.status==200 and isinstance(body,dict) and 'images' in body else 'unexpected_response'\n  except urllib.error.HTTPError as e:\n   out['http']=e.code\n   out['state']={401:'unauthorized',403:'forbidden',407:'proxy_auth',429:'rate_limit'}.get(e.code,'http_error')\n  except urllib.error.URLError as e:out['state']='network_error'\nexcept Exception:out['state']='unexpected_error'\nout['ms']=round((time.monotonic()-t)*1000)\nprint(json.dumps(out))\n"
+def tmdb61():
+ result={'t':time.time(),'state':'agent_error'}
+ try:
+  raw=json.loads(subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',TMDB61_CODE],timeout=20,text=True,stderr=subprocess.DEVNULL))
+  if raw.get('state') in ('ok','proxy_missing','proxy_invalid','token_missing','unexpected_response','unauthorized','forbidden','proxy_auth','rate_limit','http_error','network_error','unexpected_error'):
+   result['state']=raw['state']
+  for k in ('http','ms'):
+   if type(raw.get(k)) is int:result[k]=raw[k]
+ except Exception:pass
+ result['t']=time.time()
+ atomic(R/'tmdb61.status',json.dumps(result).encode())
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -103,8 +116,9 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>1024:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
-   subprocess.check_output(['docker',d['action'],c],timeout=35,stderr=subprocess.DEVNULL)
+   if d.get('action') not in ('start','stop','restart','tmdb_check') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d['action']=='tmdb_check':tmdb61()
+   else:subprocess.check_output(['docker',d['action'],c],timeout=35,stderr=subprocess.DEVNULL)
    result['action']=d['action']
   result['state']=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',c],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
   if result['state']=='running':
