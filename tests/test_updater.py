@@ -93,6 +93,22 @@ class UpdateTests(unittest.TestCase):
         self.assert_files(self.old)
         self.restart.assert_not_called()
 
+    def test_history_persists_install_and_rollback(self):
+        self.stage()
+        self.request('install')
+        self.request('rollback')
+        rows=json.loads((self.r/'update-history.json').read_text())
+        self.assertEqual([(r['action'],r['from'],r['to'],r['result']) for r in rows],
+                         [('install','5.4','v5.5','success'),('rollback','v5.5','5.4','success')])
+        self.assertTrue(all(r['time']>0 for r in rows))
+
+    def test_history_records_failed_install(self):
+        self.stage()
+        self.op.open.side_effect=OSError('outage')
+        self.request('install')
+        rows=json.loads((self.r/'update-history.json').read_text())
+        self.assertEqual(rows[-1]['result'],'recovery_failed')
+
     def test_auto_switch(self):
         self.request('auto_on')
         self.assertTrue(self.status()['auto'])
