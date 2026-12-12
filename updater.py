@@ -45,7 +45,9 @@ def contents(p):
 def snapshot(p):
  with zipfile.ZipFile(p,'w',zipfile.ZIP_DEFLATED) as z:
   for n in NAMES:z.writestr(n,(R/n).read_bytes())
-  if all((S.parent/n).is_file() for n in HOST_NAMES):
+  present=[(S.parent/n).is_file() for n in HOST_NAMES]
+  if any(present) and not all(present):raise ValueError('Incomplete host installation')
+  if all(present):
    z.writestr('components.json',json.dumps({'schema':1,'components':list(NAMES+HOST_NAMES)}))
    for n in HOST_NAMES:z.writestr(n,(S.parent/n).read_bytes())
 def deploy(files):
@@ -71,6 +73,9 @@ def deploy(files):
  # Host modules are replaced only after the web health check.
  for n in HOST_NAMES:
   if n in files:atomic(S.parent/n,files[n])
+ if any(n in files for n in HOST_NAMES):
+  for n in HOST_NAMES:
+   for cached in (S.parent/'__pycache__').glob(n[:-3]+'.*.pyc'):cached.unlink()
  if all(n in files for n in HOST_NAMES):
   subprocess.run([sys.executable,'-m','py_compile',*(str(S.parent/n) for n in HOST_NAMES)],check=True,timeout=20)
 def github(force=False,download=False):
