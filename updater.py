@@ -677,10 +677,25 @@ def recovery85_probe():
   subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',code],timeout=8,stderr=subprocess.DEVNULL)
   return 'ok'
  except (subprocess.CalledProcessError,subprocess.TimeoutExpired):return 'failed'
+
+def recovery85_notify(event):
+ import re,urllib.parse
+ try:
+  p=R/'settings42.json'
+  if p.is_symlink() or p.stat().st_size>65536:return
+  d=json.loads(p.read_text());token=d.get('telegram_token','');chat=str(d.get('telegram_chat',''))
+  if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token) or not re.fullmatch(r'-?[0-9]+|@[A-Za-z0-9_]+',chat):return
+  class NoRedirect(urllib.request.HTTPRedirectHandler):
+   def redirect_request(self,*a,**k):return None
+  op=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+  with op.open('https://api.telegram.org/bot'+token+'/sendMessage',urllib.parse.urlencode({'chat_id':chat,'text':'Dashboard SRP: '+event}).encode(),timeout=8):pass
+ except Exception:pass
+
 def recovery85_tick(now=None):
  now=time.time() if now is None else now
  d=recovery85_config()
  if not d['enabled'] or now-d['last']<60:return
+ previous=d['event']
  d['last']=now
  d['attempts']=[x for x in d['attempts'] if 0<=now-x<86400]
  try:state=recovery85_probe()
@@ -701,6 +716,8 @@ def recovery85_tick(now=None):
     except Exception:d['event']='restart_failed'
    else:d['failures']=0;d['event']=confirmed
  recovery85_save(d)
+ if d['event'] in ('restarted','restart_failed','rate_limited') and d['event']!=previous:recovery85_notify(d['event'])
+ elif d['event']=='ok' and previous in ('failed','restarted','restart_failed','rate_limited'):recovery85_notify('health restored')
 
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
