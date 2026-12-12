@@ -15,3 +15,14 @@
 !/.github/workflows/tests.yml
 !/VERSION
 !/components.json
+
+!/.github/workflows/proxy-release.yml
+!/russian-search/
+!/russian-search/VERSION
+!/russian-search/proxy.py
+!/russian-search/Dockerfile
+!/russian-search/compose.yaml
+!/russian-search/.env.example
+!/russian-search/README.txt
+!/russian-search/update.sh
+!/russian-search/test_proxy.py
