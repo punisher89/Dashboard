@@ -13,6 +13,7 @@ class HistoryTests(unittest.TestCase):
      updater.history86_record(r)
      updater.history86_record(r)
     updater.history86_event(now-10,'restarted')
+    updater.history86_event(now-5,'recovery_confirmed')
     updater.history86_publish(now)
     d=json.loads((p/'history86.status').read_text())
     for period in ('1','7','30'):
@@ -21,5 +22,7 @@ class HistoryTests(unittest.TestCase):
      self.assertEqual(r['availability'],50)
      self.assertEqual(r['ms'],20)
      self.assertEqual(d['periods'][period]['counts']['restart_commands_ok'],1)
+     self.assertEqual(d['periods'][period]['counts']['recovery_confirmed'],1)
+     self.assertEqual(d['periods'][period]['counts']['recovery_failed'],0)
     with updater.history86_db() as db:
      self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0],3)

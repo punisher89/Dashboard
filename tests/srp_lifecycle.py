@@ -89,6 +89,24 @@ def main():
             with release_fixture(candidate,target):updater.srp_update64('install')
             assert status()['message']=='Update successful',status()
             verify(target);check_data()
+            state,instance=updater.checked88()
+            assert state=='ok' and instance
+            print('HEALTH AFTER RESTART',flush=True)
+            updater.recovery85_control({'operation':'on'})
+            with patch.object(updater,'recovery85_probe',return_value='failed'):
+                for now in (100000,100060,100120):
+                    updater.recovery85_tick(now)
+            assert updater.recovery85_config()['event']=='restarted'
+            verify(target)
+            updater.recovery85_tick(100180)
+            assert updater.recovery85_config()['event']=='recovery_confirmed'
+            updater.srp_compose('stop')
+            updater.recovery85_tick(100240)
+            assert updater.recovery85_config()['event']=='skipped'
+            assert updater.running88() is None
+            updater.recovery85_control({'operation':'off'})
+            updater.srp_compose('start')
+            verify(target);check_data()
             backup=releases/'srp/previous'
             assert (backup/'.env').read_bytes()==env
             assert (backup/'.env').stat().st_mode & 0o777 == 0o600

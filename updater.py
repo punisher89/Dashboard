@@ -2,7 +2,7 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.7.2'
+UPDATER_VERSION='8.8'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status','history86.status') else 0o600)
@@ -819,6 +819,7 @@ def history86_publish(now=None):
    points=db.execute("SELECT CAST(t/? AS INTEGER)*?,name,count(*),sum(state='ok'),sum(state='error'),avg(CASE WHEN state='ok' THEN ms END) FROM samples WHERE t>=? GROUP BY 1,2 ORDER BY 1,2 LIMIT 4000",(bucket,bucket,since)).fetchall()
    events=db.execute('SELECT t,event FROM events WHERE t>=? ORDER BY t DESC LIMIT 200',(since,)).fetchall()
    counts=dict(db.execute('SELECT event,count(*) FROM events WHERE t>=? GROUP BY event',(since,)).fetchall())
+   for event in ('recovery_confirmed','recovery_failed','recovery_unknown'):counts.setdefault(event,0)
    counts['restart_commands_ok']=counts.get('restarted',0)
    counts['restart_commands_failed']=counts.get('restart_failed',0)
    periods[str(days)]={'services':[dict(name=n,total=a,ok=b,errors=c,availability=round(100*b/(b+c),2) if b+c else None,ms=round(m,1) if m is not None else None) for n,a,b,c,m in rows],'points':points,'events':events,'counts':counts}
@@ -833,25 +834,41 @@ def history86_tick():
 def recovery85_config():
  try:
   d=json.loads((S/'recovery85.json').read_text())
-  return dict(enabled=d.get('enabled') is True,last=float(d.get('last',0)),failures=int(d.get('failures',0)),attempts=[float(x) for x in d.get('attempts',[])][-3:],event=str(d.get('event',''))[:100])
+  return dict(instance=d.get('instance'),expected=d.get('expected'),enabled=d.get('enabled') is True,last=float(d.get('last',0)),failures=int(d.get('failures',0)),attempts=[float(x) for x in d.get('attempts',[])][-3:],event=str(d.get('event',''))[:100])
  except (OSError,ValueError,TypeError):return dict(enabled=False,last=0,failures=0,attempts=[],event='')
 def recovery85_save(d):
  atomic(S/'recovery85.json',json.dumps(d).encode())
- atomic(R/'recovery85.status',json.dumps(dict(d,t=time.time())).encode())
+ atomic(R/'recovery85.status',json.dumps({k:v for k,v in dict(d,t=time.time()).items() if k not in ('instance','expected')}).encode())
 def recovery85_control(req):
  d=recovery85_config()
  if req.get('operation') not in ('on','off'):raise ValueError()
- d.update(enabled=req['operation']=='on',failures=0,event='enabled' if req['operation']=='on' else 'disabled')
+ if d['event'] in ('restarted','restart_pending'):
+  history86_event(time.time(),'recovery_unknown')
+ d.update(expected=None,enabled=req['operation']=='on',failures=0,event='enabled' if req['operation']=='on' else 'disabled')
  recovery85_save(d)
-def recovery85_probe():
- # Never start an intentionally stopped container.
- state=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',SRP_CONTAINER],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
- if state!='running':return 'skipped'
+def running88():
+ import re
+ raw=subprocess.check_output(['docker','inspect','--format','{{.Id}} {{.State.Status}} {{.State.StartedAt}}',SRP_CONTAINER],
+                             timeout=5,text=True,stderr=subprocess.DEVNULL)
+ cid,state,started=raw.strip().split()
+ if state!='running' or not re.fullmatch('[a-f0-9]{64}',cid):return None
+ return [cid,started]
+
+def recovery85_probe(instance):
+ if not instance:return 'skipped'
  code="import urllib.request,sys; r=urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8090/health',timeout=3); sys.exit(0 if r.status==200 and r.read(3)==b'ok' else 1)"
  try:
-  subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',code],timeout=8,stderr=subprocess.DEVNULL)
+  subprocess.check_output(['docker','exec',instance[0],'python','-c',code],timeout=8,stderr=subprocess.DEVNULL)
   return 'ok'
  except (subprocess.CalledProcessError,subprocess.TimeoutExpired):return 'failed'
+
+def checked88():
+ try:
+  instance=running88()
+  state=recovery85_probe(instance) if instance else 'skipped'
+  if instance and running88()==instance:return state,instance
+ except Exception:pass
+ return 'skipped',None
 
 def recovery85_notify(event):
  import re,urllib.parse
@@ -873,27 +890,41 @@ def recovery85_tick(now=None):
  previous=d['event']
  d['last']=now
  d['attempts']=[x for x in d['attempts'] if 0<=now-x<86400]
- try:state=recovery85_probe()
- except Exception:state='skipped'
+ state,instance=checked88()
+ if d.get('instance')!=instance:d['failures']=0
+ d['instance']=instance
  d['failures']=min(3,d['failures']+1) if state=='failed' else 0
  d['event']=state
- if d['failures']>=3:
+ if previous in ('restarted','restart_pending'):
+  # Only the exact post-restart container generation may confirm an attempt.
+  expected=d.pop('expected',None)
+  if previous!='restarted' or not expected or expected!=instance or not d['attempts'] or now-d['attempts'][-1]>300:
+   d['event']='recovery_unknown'
+  else:d['event']='recovery_confirmed' if state=='ok' else 'recovery_failed'
+ elif d['failures']>=3:
   if len(d['attempts'])>=3 or (d['attempts'] and now-d['attempts'][-1]<900):d['event']='rate_limited'
   else:
-   try:confirmed=recovery85_probe()
-   except Exception:confirmed='skipped'
-   if confirmed=='failed':
+   confirmed,current=checked88()
+   if confirmed=='failed' and current==instance:
     d['attempts'].append(now);d['failures']=0;d['event']='restart_pending'
     recovery85_save(d)
     try:
-     subprocess.check_output(['docker','restart',SRP_CONTAINER],timeout=35,stderr=subprocess.DEVNULL)
-     d['event']='restarted'
+     if (R/'srp60.request').exists() or running88()!=instance:
+      d['attempts'].pop()
+      d['event']='skipped'
+     else:
+      subprocess.check_output(['docker','restart',instance[0]],timeout=35,stderr=subprocess.DEVNULL)
+      d['event']='restarted'
     except Exception:d['event']='restart_failed'
-   else:d['failures']=0;d['event']=confirmed
+    if d['event']=='restarted':
+     try:after=running88()
+     except Exception:after=None
+     d['expected']=after if after and after[0]==instance[0] and after!=instance else None
+   else:d['failures']=0;d['event']=confirmed if current==instance else 'skipped'
  recovery85_save(d)
  if d['event']!=previous or d['event'] in ('restarted','restart_failed'):history86_event(now,d['event'])
- if d['event'] in ('restarted','restart_failed','rate_limited') and d['event']!=previous:recovery85_notify(d['event'])
- elif d['event']=='ok' and previous in ('failed','restarted','restart_failed','rate_limited'):recovery85_notify('health restored')
+ if d['event'] in ('restarted','restart_failed','rate_limited','recovery_confirmed','recovery_failed','recovery_unknown') and d['event']!=previous:recovery85_notify(d['event'])
+ elif d['event']=='ok' and previous in ('failed','restart_failed','rate_limited','recovery_failed'):recovery85_notify('health restored')
 
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.

@@ -18,7 +18,13 @@ try:
    state={}
    def route(r):
     path=r.request.url.split('?')[0]
-    if path.endswith('/api/srp60'):
+    if path.endswith('/api/history86'):
+     period={'counts':{'restart_commands_ok':2,'recovery_confirmed':1,'recovery_failed':1},
+             'events':[[time.time(),'recovery_confirmed']],
+             'services':[{'name':'=SRP','errors':1,'availability':50,'ms':12}],
+             'points':[[time.time()-30,'=SRP',2,1,1,12]]}
+     r.fulfill(json={'t':time.time(),'periods':{k:period for k in ('1','7','30')}})
+    elif path.endswith('/api/srp60'):
      if r.request.method=='POST':
       d=r.request.post_data_json;requests.append(d)
       if d.get('operation') in ('settings','save_settings'):
@@ -38,6 +44,15 @@ try:
    page.locator('#srp80Save').click()
    expect(page.locator('#srp80State')).to_have_text('Сохранено',timeout=10000)
    assert requests[-1]['cache_hours']==24
+   page.locator('#nav').get_by_text('Индексаторы Sonarr',exact=True).click()
+   expect(page.locator('#history86Events')).to_contain_text('восстановлено 1 · сбой 1')
+   expect(page.locator('#history86Events')).to_contain_text('Работа подтверждена')
+   for period in ('1','7','30'):
+    page.locator('#history86Period').select_option(period)
+    assert page.locator('#history86Chart').evaluate('c=>c.getContext("2d").getImageData(0,20,640,140).data.some(x=>x)')
+   with page.expect_download() as download:page.locator('#history86CSV').click()
+   assert download.value.suggested_filename=='dashboard-history-30d.csv'
+   assert "'=SRP" in download.value.path().read_text()
    assert not errors,errors
    page.screenshot(path=f'/tmp/dashboard-{width}.png',full_page=True)
    page.close()
