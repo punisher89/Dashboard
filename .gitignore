@@ -13,3 +13,4 @@
 !/tests/
 !/tests/test_updater.py
 !/.github/workflows/tests.yml
+!/VERSION
