@@ -118,16 +118,109 @@ e('updAuto').onchange=async()=>{const enabled=e('updAuto').checked;autoPending=t
 
 
 (()=>{const out=document.getElementById('media90Cards'),msg=document.getElementById('media90Message');let busy=false,instances=[];
+const grid=document.getElementById('widgetGrid');
+const overview=document.createElement('section'),overviewLink=document.createElement('button'),overviewStatus=document.createElement('p');
+overviewLink.type='button';overviewLink.textContent='Открыть Media Center';
+overviewLink.onclick=()=>[...document.getElementById('nav').children].find(control=>control.textContent==='Media Center')?.click();
+overviewStatus.textContent='Ожидание данных интеграций';
+overview.append(overviewStatus,overviewLink);
+if(grid)grid.before(overview);
 const field=id=>document.getElementById('media90'+id),existing=field('Existing');
 existing.onchange=()=>{const a=instances.find(x=>x.id===existing.value);for(const [key,prop] of [['Id','id'],['Type','type'],['Name','name'],['Url','url']])field(key).value=a?.[prop]|| (key==='Type'?'sonarr':'');field('Id').readOnly=!!a;field('Type').disabled=!!a;field('Enabled').checked=!!a?.enabled;field('Token').value=''};
-field('Form').onsubmit=async ev=>{ev.preventDefault();if(!confirm('Сохранить интеграцию?'))return;const button=field('Form').querySelector('button[type=submit]');button.disabled=true;try{const instance={id:field('Id').value,type:field('Type').value,name:field('Name').value,url:field('Url').value,token:field('Token').value,enabled:field('Enabled').checked};const r=await fetch('/api/media90',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({instance,confirm:true})});if(!r.ok)throw Error('HTTP '+r.status);field('Token').value='';field('SaveStatus').textContent='Запрос принят. Дождитесь обновления статуса агента.'}catch(x){field('SaveStatus').textContent=x.message}finally{button.disabled=false}};
+const pending=new Set();
+let lastCommand;
+async function command(payload, question) {
+ if(question&&!confirm(question))return;
+ const key=JSON.stringify(payload);
+ if(pending.has(key))return;
+ pending.add(key);
+ try {
+  const response=await fetch('/api/media90',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,confirm:true})});
+  if(!response.ok)throw Error(response.status===409?'Агент уже обрабатывает запрос':'Ошибка HTTP '+response.status);
+  lastCommand=(await response.json()).request_id;
+  field('SaveStatus').textContent='Команда принята. Ожидание результата.';
+  field('Token').value='';
+  for(const delay of [2000,6000,16000,35000,65000])setTimeout(()=>{if(lastCommand)refresh()},delay);
+ }catch(error){field('SaveStatus').textContent=error.message}
+ finally{pending.delete(key)}
+}
+field('Form').onsubmit=event=>{
+ event.preventDefault();
+ const instance={id:field('Id').value,type:field('Type').value,name:field('Name').value,url:field('Url').value,token:field('Token').value,enabled:field('Enabled').checked};
+ command({instance},'Проверить и сохранить интеграцию?');
+};
+function button(parent,label,handler) {
+ const control=document.createElement('button');
+ control.type='button';control.textContent=label;control.onclick=handler;
+ parent.append(control);return control;
+}
+button(field('Form'),'Удалить интеграцию',()=>{
+ if(existing.value)command({operation:'delete',id:existing.value},'Удалить настройки выбранной интеграции?');
+});
+function list(parent,label,rows,render) {
+ if(!rows?.length)return;
+ const details=document.createElement('details'),summary=document.createElement('summary');
+ summary.textContent=label+' ('+rows.length+')';
+ details.append(summary);
+ for(const row of rows)render(details,row);
+ parent.append(details);
+}
+const statusText={ok:'Доступен',error:'Ошибка',blocked:'Недоступна зависимость',unknown:'Ожидание',disabled:'Отключён',authorization:'Ошибка авторизации',timeout:'Тайм-аут',connection:'Ошибка соединения',restarted:'Ожидается проверка после перезапуска',recovery_confirmed:'Восстановлен',recovery_failed:'Восстановление не подтверждено',recovery_unknown:'Результат не определён',rate_limited:'Лимит попыток',cooldown:'Ожидание паузы',watching:'Наблюдение',restart_failed:'Ошибка перезапуска',unavailable:'Недоступен',available:'Восстановлен'};
+const label=value=>statusText[value]||value||'—';
+const date=value=>value?new Date(value*1000).toLocaleString():'—';
+const minutes=value=>Number.isFinite(value)?(value/60).toFixed(1)+' мин':'—';
+let eventFilter='all',eventCategory='all';
+function notifications(parent,data) {
+ const card=document.createElement('section'),title=document.createElement('h2');
+ title.textContent='Уведомления и инциденты';card.append(title);
+ const status=document.createElement('select'),category=document.createElement('select'),items=document.createElement('div');
+ status.setAttribute('aria-label','Статус уведомлений');category.setAttribute('aria-label','Категория уведомлений');
+ for(const [text,key] of [['Все уведомления','all'],['Непрочитанные','unread'],['Прочитанные','read']])status.add(new Option(text,key));
+ for(const [text,key] of [['Все категории','all'],['Интеграции','integration'],['Docker','docker'],['Восстановление','recovery']])category.add(new Option(text,key));
+ status.value=eventFilter;category.value=eventCategory;
+ function render() {
+  eventFilter=status.value;eventCategory=category.value;
+  items.replaceChildren();
+  const matches=(data.notifications||[]).filter(event=>(eventFilter==='all'||Boolean(event.seen)===(eventFilter==='read'))&&(eventCategory==='all'||eventCategory===event.category));
+  if(!matches.length)line(items,'Уведомления','Нет записей');
+  for(const event of matches){
+   const item=document.createElement('div');items.append(item);
+   line(item,date(event.t)+' · '+event.service,label(event.state));
+   if(!event.seen)button(item,'Прочитано',()=>command({operation:'read',id:event.id}));
+  }
+ }
+ status.onchange=category.onchange=render;
+ card.append(status,category,items);
+ render();
+ for(const stat of data.reliability||[])line(card,stat.id,'MTTR '+minutes(stat.mttr)+' · MTBF '+minutes(stat.mtbf));
+ list(card,'Инциденты',data.incidents,(el,item)=>line(el,item.service,date(item.started)+' → '+(item.ended?date(item.ended):'открыт')));
+ button(card,'CSV инцидентов',()=>{
+  const quote=value=>{let text=String(value??'');if(/^[=+@\-\t\r\n]/.test(text))text="'"+text;return '"'+text.replaceAll('"','""')+'"'};
+  const rows=[['id','service','started_unix','ended_unix'],...(data.incidents||[]).map(x=>[x.id,x.service,x.started,x.ended])];
+  const url=URL.createObjectURL(new Blob(['\ufeff'+rows.map(row=>row.map(quote).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+  const link=document.createElement('a');link.href=url;link.download='dashboard-incidents.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ });
+ if(data.notification_error)line(card,'Доставка','Проверьте настройки уведомлений');
+ parent.append(card);
+}
 function line(parent,label,value){const p=document.createElement('p');p.textContent=label+': '+String(value);parent.append(p)}
-async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/api/media90',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();instances=d.instances||[];const selected=existing.value;existing.replaceChildren(new Option('Новый',''));for(const a of instances)existing.add(new Option(a.name,a.id));existing.value=selected;out.replaceChildren();msg.textContent=d.error?'Ошибка: '+d.error:!d.instances?.length?'Нет настроенных интеграций':d.t?'Обновлено: '+new Date(d.t*1000).toLocaleString('ru-RU'):'Ожидание агента';
-if(d.host){const card=document.createElement('section');const h=document.createElement('h2');h.textContent='ZimaOS / Docker';card.append(h);const m=d.host.memory||{},disk=d.host.disk||{};const gb=n=>Number.isFinite(n)?(n/1073741824).toFixed(2)+' ГиБ':'—';line(card,'RAM доступно',gb(m.MemAvailable));line(card,'RAM всего',gb(m.MemTotal));line(card,'Диск свободно',gb(disk.free));line(card,'Нагрузка',(d.host.load||[]).join(' / '));for(const c of d.host.containers||[])line(card,c.Names,c.Status);out.append(card)}
-if(d.recovery?.length||d.recovery_error){const card=document.createElement('section');line(card,'Восстановление','Диагностический режим');if(d.recovery_error)line(card,'Ошибка','Проверьте политику восстановления');for(const x of d.recovery||[]){line(card,x.id,x.state==='eligible'?'Требуется восстановление (перезапуск не выполнен)':'Наблюдение');line(card,'Последовательные ошибки',x.failures);line(card,'Попытки за сутки',(x.attempts||[]).length)}out.append(card)}
-if(d.events?.length){const card=document.createElement('section');line(card,'Уведомления','Последние события');for(const x of d.events.slice(-20).reverse())line(card,new Date(x.t*1000).toLocaleString()+' '+x.id,x.state==='ok'?'Восстановлен':'Недоступен');out.append(card)}
-if(d.dependencies?.length){const card=document.createElement('section');line(card,'Диагностика','Группы сервисов');for(const x of d.dependencies)line(card,x.type,x.state);out.append(card)}
-for(const a of d.instances||[]){const card=document.createElement('section'),h=document.createElement('h2');h.textContent=a.name;card.append(h);const b=(d.services||[]).find(x=>x.id===a.id)||{};line(card,'Тип',a.type);line(card,'Статус',!a.enabled?'Отключён':({ok:'Доступен',error:'Ошибка',unsupported:'Не поддерживается'}[b.state]||'Ожидание'));if(Number.isFinite(b.ms))line(card,'Задержка',b.ms+' мс');for(const [obj,labels] of [[b.media,{library:'Медиатека',monitored:'Отслеживается',missing:'Отсутствует',queue:'Очередь'}],[b.indexers,{total:'Индексаторы',enabled:'Включено'}],[b.transfer,{dl_info_speed:'Загрузка, Б/с',up_info_speed:'Отдача, Б/с'}],[b.playback,{active:'Просмотры',libraries:'Медиатеки',transcoding:'Транскодирование'}]])if(obj)for(const [k,v] of Object.entries(labels))if(obj[k]!==undefined)line(card,v,obj[k]);if(b.transfer?.torrents){const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Загрузки ('+b.transfer.torrents.length+', до 50)';details.append(summary);for(const t of b.transfer.torrents){const item=document.createElement('section'),name=document.createElement('strong'),progress=document.createElement('progress');name.textContent=t.name;progress.max=1;progress.value=t.progress;progress.setAttribute('aria-label',t.name);item.append(name,progress);line(item,'Прогресс',(t.progress*100).toFixed(1)+'%');line(item,'Статус',t.state);line(item,'Скорость',(t.dl_speed/1048576).toFixed(2)+' МиБ/с ↓ / '+(t.up_speed/1048576).toFixed(2)+' МиБ/с ↑');line(item,'ETA',t.eta>=0&&t.eta<8640000?Math.ceil(t.eta/60)+' мин':'—');line(item,'Ratio',t.ratio.toFixed(2));details.append(item)}card.append(details)}if(b.transfer?.torrent_error)line(card,'Загрузки','Список недоступен');const stats=(d.analytics||[]).find(x=>x.id===a.id);if(stats){line(card,'Проверок за сутки',stats.ok+stats.errors);line(card,'Ошибок за сутки',stats.errors);if(stats.avg_ms!==null)line(card,'Средняя задержка',stats.avg_ms+' мс')}if(b.calendar?.length){const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Календарь';details.append(summary);for(const item of b.calendar)line(details,item.date,item.title);card.append(details)}out.append(card)}
+async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/api/media90',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();instances=d.instances||[];const enabled=instances.filter(x=>x.enabled).length,available=(d.services||[]).filter(x=>x.state==='ok').length;overviewStatus.textContent=enabled?'Media Center · доступно '+available+' из '+enabled:'Media Center · нет включённых интеграций';const selected=existing.value;existing.replaceChildren(new Option('Новый',''));for(const a of instances)existing.add(new Option(a.name,a.id));existing.value=selected;out.replaceChildren();if(lastCommand&&d.command?.request_id===lastCommand){field('SaveStatus').textContent=d.command.state==='ok'?'Команда выполнена':'Ошибка: '+label(d.command.error);for(const check of d.command.health||[])field('SaveStatus').textContent+=' · '+check.id+' '+label(check.state);lastCommand=undefined}msg.textContent=d.error?'Ошибка: '+d.error:!d.instances?.length?'Нет настроенных интеграций':d.t?'Обновлено: '+new Date(d.t*1000).toLocaleString('ru-RU'):'Ожидание агента';
+if(d.host){const card=document.createElement('section');const h=document.createElement('h2');h.textContent='ZimaOS / Docker';card.append(h);const m=d.host.memory||{},disk=d.host.disk||{};const gb=n=>Number.isFinite(n)?(n/1073741824).toFixed(2)+' ГиБ':'—';line(card,'RAM доступно',gb(m.MemAvailable));line(card,'RAM всего',gb(m.MemTotal));line(card,'Диск свободно',gb(disk.free));line(card,'Нагрузка',(d.host.load||[]).join(' / '));for(const c of d.host.containers||[]){const item=document.createElement('div');line(item,c.Names,c.Status);if(d.host.controllable?.includes(c.Names))for(const [action,title] of [['start','Запустить'],['stop','Остановить'],['restart','Перезапустить']])button(item,title,()=>command({operation:'docker',container:c.Names,action},title+' '+c.Names+'?'));card.append(item)}out.append(card)}
+if(d.recovery?.length||d.recovery_error){const card=document.createElement('section');line(card,'Восстановление','Политика хоста');if(d.recovery_error)line(card,'Ошибка','Проверьте политику восстановления');for(const x of d.recovery||[]){line(card,x.id,label(x.state));line(card,'Последовательные ошибки',x.failures);line(card,'Попытки за сутки',(x.attempts||[]).length)}out.append(card)}
+notifications(out,d);
+if(d.dependencies?.length){
+ const card=document.createElement('section');
+ line(card,'Диагностика','Карта зависимостей');
+ const names=new Map(d.dependencies.map(node=>[node.id,node.name]));
+ for(const node of d.dependencies){
+  line(card,node.name,label(node.state)+(node.error?' · '+label(node.error):''));
+  if(node.causes?.length)line(card,'Причина',node.causes.map(id=>names.get(id)||id).join(', '));
+  if(node.impact?.length)line(card,'Зависимые сервисы',node.impact.map(id=>names.get(id)||id).join(', '));
+  if(node.state==='error'&&node.hint)line(card,'Что проверить',node.hint);
+ }
+ out.append(card);
+}
+for(const a of d.instances||[]){const card=document.createElement('section'),h=document.createElement('h2');h.textContent=a.name;card.append(h);const b=(d.services||[]).find(x=>x.id===a.id)||{};line(card,'Тип',a.type);line(card,'Статус',!a.enabled?'Отключён':({ok:'Доступен',error:'Ошибка',unsupported:'Не поддерживается'}[b.state]||'Ожидание'));if(Number.isFinite(b.ms))line(card,'Задержка',b.ms+' мс');for(const [obj,labels] of [[b.media,{library:'Медиатека',monitored:'Отслеживается',missing:'Отсутствует',queue:'Очередь'}],[b.indexers,{total:'Индексаторы',enabled:'Включено'}],[b.transfer,{dl_info_speed:'Загрузка, Б/с',up_info_speed:'Отдача, Б/с'}],[b.playback,{active:'Просмотры',libraries:'Медиатеки',transcoding:'Транскодирование'}]])if(obj)for(const [k,v] of Object.entries(labels))if(obj[k]!==undefined)line(card,v,obj[k]);if(b.error)line(card,'Диагностика API',label(b.error));if(b.media_error)line(card,'Данные API',label(b.media_error));list(card,'Записи медиатеки',b.media?.library_items,(el,x)=>{const item=document.createElement('div');el.append(item);line(item,x.title,x.status);if(x.id)button(item,'Обновить метаданные',()=>command({operation:'refresh_media',id:a.id,media_id:String(x.id)},'Обновить метаданные «'+x.title+'»?'))});list(card,'Предупреждения API',b.warnings,(el,x)=>line(el,x.source,x.severity));if(b.warnings_error)line(card,'Предупреждения',label(b.warnings_error));if(b.calendar_error)line(card,'Календарь',label(b.calendar_error));list(card,'Очередь и импорт',b.media?.queue_items,(el,x)=>line(el,x.title,[x.state,x.stage,x.tracking].filter(Boolean).join(' · ')));list(card,'Индексаторы',b.indexers?.items,(el,x)=>line(el,x.name,x.blocked_until?'Блокировка до '+x.blocked_until:x.last_failure?'Ошибка '+x.last_failure:x.enabled?'Включён':'Отключён'));if(b.indexers?.status_error)line(card,'Статус индексаторов',label(b.indexers.status_error));list(card,'Медиатеки',b.playback?.folders,(el,x)=>line(el,x.title,x.type));list(card,'Активные сессии',b.playback?.sessions,(el,x)=>line(el,x.title,[x.client,x.state,x.transcoding?'Транскодирование':''].filter(Boolean).join(' · ')));if(b.transfer?.torrents){const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Загрузки ('+b.transfer.torrents.length+', до 50)';details.append(summary);for(const t of b.transfer.torrents){const item=document.createElement('section'),name=document.createElement('strong'),progress=document.createElement('progress');name.textContent=t.name;progress.max=1;progress.value=t.progress;progress.setAttribute('aria-label',t.name);item.append(name,progress);line(item,'Прогресс',(t.progress*100).toFixed(1)+'%');line(item,'Статус',t.state);line(item,'Скорость',(t.dl_speed/1048576).toFixed(2)+' МиБ/с ↓ / '+(t.up_speed/1048576).toFixed(2)+' МиБ/с ↑');line(item,'ETA',t.eta>=0&&t.eta<8640000?Math.ceil(t.eta/60)+' мин':'—');line(item,'Ratio',t.ratio.toFixed(2));if(t.hash)for(const [action,title] of [['pause','Пауза'],['resume','Возобновить'],['delete','Удалить загрузку']])button(item,title,()=>command({operation:'torrent',id:a.id,hash:t.hash,action},title+'? Файлы останутся на диске.'));details.append(item)}card.append(details)}if(b.transfer?.torrent_error)line(card,'Загрузки','Список недоступен');const stats=(d.analytics||[]).find(x=>x.id===a.id);if(stats){line(card,'Проверок за сутки',stats.ok+stats.errors);line(card,'Ошибок за сутки',stats.errors);if(stats.avg_ms!==null)line(card,'Средняя задержка',stats.avg_ms+' мс')}if(b.calendar?.length){const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Календарь';details.append(summary);for(const item of b.calendar)line(details,item.date,item.title);card.append(details)}out.append(card)}
 }catch(x){msg.textContent=x.message}finally{busy=false}}
 document.getElementById('media90Refresh').onclick=refresh;refresh();setInterval(()=>{if(out.getClientRects().length)refresh()},60000)})();
 </script>

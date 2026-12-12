@@ -369,9 +369,18 @@ class Handler42(Handler):
   if self.path=='/api/traffic':return self.reply(traffic())
   if self.path=='/api/xray':return self.reply(read_agent('agent-logs.json'))
   if self.path=='/manifest.webmanifest':
-   return self.reply({'name':'VLESS Dashboard','short_name':'VLESS','start_url':'/','display':'standalone','icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml'}]})
+   return self.reply({'name':'VLESS Dashboard','short_name':'Dashboard','id':'/','scope':'/','start_url':'/','display':'standalone','icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml','purpose':'any'}]})
   if self.path in ('/icon.svg','/sw.js'):
-   p=ROOT/self.path[1:]; self.send_response(200);self.send_header('Content-Type','image/svg+xml' if self.path.endswith('svg') else 'application/javascript');self.end_headers();self.wfile.write(p.read_bytes());return
+   p=ROOT/self.path[1:]
+   if p.is_file():data=p.read_bytes()
+   elif self.path=='/sw.js':
+    data=b"self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));self.addEventListener('fetch',()=>{});"
+   else:
+    data=b'<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192"><rect width="192" height="192" rx="38" fill="#087af5"/><path d="M38 113h25l17-49 27 68 16-37h31" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+   self.send_response(200)
+   self.send_header('Content-Type','image/svg+xml' if self.path.endswith('svg') else 'application/javascript')
+   self.send_header('Cache-Control','no-store')
+   self.end_headers();self.wfile.write(data);return
   super().do_GET()
  def do_POST(self):
   if not self.gate():return
@@ -598,18 +607,44 @@ class Handler60(Handler51):
   return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status'),sync=update_status54('sync71.status'),sync_auto=update_status54('sync72.status'),config=update_status54('config81.status'),diagnostics=update_status54('diag83.status'),recovery=update_status54('recovery85.status')))
  def media90_post(self):
   if not self.gate():return
-  if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):return self.reply({'error':'Origin'},403)
-  if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Origin'},403)
   try:
+   origin=self.headers.get('Origin')
+   if origin:
+    parsed=urlsplit(origin)
+    if parsed.scheme not in ('http','https') or parsed.netloc!=self.headers.get('Host') or parsed.path or parsed.query or parsed.fragment:
+     return self.reply({'error':'Origin'},403)
+   if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':
+    return self.reply({'error':'Origin or content type'},403)
    n=int(self.headers.get('Content-Length',0))
    if not 0<n<=4096:raise ValueError()
-   d=json.loads(self.rfile.read(n));row=d['instance']
-   if d.get('confirm') is not True or not isinstance(row,dict) or set(row)!={'id','type','name','url','token','enabled'}:raise ValueError()
-   if any(not isinstance(row[k],str) or len(row[k])>2048 for k in ('id','type','name','url','token')) or type(row['enabled']) is not bool:raise ValueError()
-   if (ROOT/'media90.request').exists():return self.reply({'error':'Request pending'},409)
-   atomic50('media90.request',{'instance':row,'t':time.time()})
-   return self.reply({'queued':True})
-  except Exception:return self.reply({'error':'Invalid request'},400)
+   data=json.loads(self.rfile.read(n))
+   if not isinstance(data,dict) or data.pop('confirm',None) is not True:raise ValueError()
+   operation=data.get('operation','save')
+   fields={'save':{'instance'},'delete':{'id'},'docker':{'container','action'},
+           'torrent':{'id','action','hash'},'read':{'id'},'refresh_media':{'id','media_id'}}
+   request_id=data.pop('request_id',secrets.token_hex(16))
+   if not isinstance(request_id,str) or not re.fullmatch(r'[a-f0-9]{32}',request_id):raise ValueError()
+   if set(data)-{'operation'}!=fields.get(operation):raise ValueError()
+   if operation=='save':
+    row=data['instance']
+    if not isinstance(row,dict) or set(row)!={'id','type','name','url','token','enabled'}:raise ValueError()
+    if any(not isinstance(row[k],str) or len(row[k])>2048 for k in ('id','type','name','url','token')) or type(row['enabled']) is not bool:raise ValueError()
+   elif any(not isinstance(v,str) or len(v)>128 for v in data.values()):raise ValueError()
+   with db() as c:
+    c.execute('CREATE TABLE IF NOT EXISTS audit87(t REAL,path TEXT)')
+    c.execute('INSERT INTO audit87 VALUES (?,?)',(time.time(),'/api/media90 '+operation))
+    c.execute('DELETE FROM audit87 WHERE t<?',(time.time()-30*86400,))
+   data.update(operation=operation,t=time.time(),request_id=request_id)
+   fd,tmp=tempfile.mkstemp(dir=ROOT)
+   try:
+    with os.fdopen(fd,'w') as stream:
+     json.dump(data,stream);stream.flush();os.fsync(stream.fileno())
+    os.link(tmp,ROOT/'media90.request')
+   finally:os.unlink(tmp)
+   return self.reply({'queued':True,'request_id':request_id},202)
+  except FileExistsError:return self.reply({'error':'Request pending'},409)
+  except (ValueError,TypeError,KeyError):return self.reply({'error':'Invalid request'},400)
+  except (OSError,sqlite3.Error):return self.reply({'error':'Request unavailable'},503)
  def do_POST(self):
   if self.observer87():return self.reply({'error':'Read only'},403)
   if urlsplit(self.path).path=='/api/media90':return self.media90_post()

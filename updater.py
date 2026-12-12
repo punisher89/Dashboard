@@ -1087,7 +1087,7 @@ def media90_validate(raw):
   ident=row.get('id','');kind=row.get('type');name=row.get('name','');url=row.get('url','');token=row.get('token','')
   if not isinstance(ident,str) or not re.fullmatch(r'[a-z0-9_-]{1,40}',ident) or ident in seen or kind not in MEDIA90_TYPES:raise ValueError('Invalid identity')
   if not isinstance(name,str) or not 1<=len(name)<=80 or any(ord(c)<32 for c in name):raise ValueError('Invalid name')
-  if not isinstance(url,str) or len(url)>256:raise ValueError('Invalid URL')
+  if not isinstance(url,str) or len(url)>256 or any(ord(c)<33 or ord(c)>126 for c in url):raise ValueError('Invalid URL')
   p=urlsplit(url)
   if p.scheme not in ('http','https') or p.username or p.password or p.query or p.fragment or p.path not in ('','/') or not p.port:raise ValueError('Invalid endpoint')
   ip=ipaddress.ip_address(p.hostname)
@@ -1098,16 +1098,12 @@ def media90_validate(raw):
   seen.add(ident);result.append(dict(id=ident,type=kind,name=name,url=p.scheme+'://'+str(ip)+':'+str(p.port),token=token,enabled=enabled))
  return result
 def media90_registry():
- p=S/'media90.json'
- if not p.exists():return []
- st=p.lstat()
- if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077 or st.st_size>65536:raise ValueError('Unsafe registry')
- return media90_validate(json.loads(p.read_text()))
+ return media90_validate(media90_private('media90.json',[]))
 def media90_public(rows):
  return [{k:r[k] for k in ('id','type','name','url','enabled')}|{'configured':bool(r['token'])} for r in rows]
 
-MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20'},'prowlarr':{'health':'/api/v1/system/status','indexers':'/api/v1/indexer'},'jellyfin':{'health':'/System/Info','sessions':'/Sessions','libraries':'/Library/VirtualFolders'},'plex':{'health':'/identity','sessions':'/status/sessions','libraries':'/library/sections'}}
-def media90_get(row,operation):
+MEDIA90_ROUTES={'sonarr':{'health':'/api/v3/system/status','library':'/api/v3/series','queue':'/api/v3/queue?page=1&pageSize=20','warnings':'/api/v3/health','command':'/api/v3/command'},'radarr':{'health':'/api/v3/system/status','library':'/api/v3/movie','queue':'/api/v3/queue?page=1&pageSize=20','warnings':'/api/v3/health','command':'/api/v3/command'},'prowlarr':{'health':'/api/v1/system/status','indexers':'/api/v1/indexer','indexer_status':'/api/v1/indexerstatus'},'jellyfin':{'health':'/System/Info','sessions':'/Sessions','libraries':'/Library/VirtualFolders'},'plex':{'health':'/identity','sessions':'/status/sessions','libraries':'/library/sections'}}
+def media90_get(row,operation,body=None):
  from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
  class NoRedirect(HTTPRedirectHandler):
   def redirect_request(self,*a,**kw):return None
@@ -1115,10 +1111,14 @@ def media90_get(row,operation):
  if not row['enabled']:raise ValueError('Disabled')
  path=MEDIA90_ROUTES[row['type']][operation] if operation!='calendar' else media90_calendar_path(row)
  headers={'Accept':'application/json'}
+ data=None
+ if body is not None:
+  headers['Content-Type']='application/json'
+  data=json.dumps(body).encode()
  if row['type']=='plex':headers['X-Plex-Token']=row['token']
  elif row['type']=='jellyfin':headers['X-Emby-Token']=row['token']
  else:headers['X-Api-Key']=row['token']
- with build_opener(ProxyHandler({}),NoRedirect()).open(Request(row['url']+path,headers=headers),timeout=4) as response:
+ with build_opener(ProxyHandler({}),NoRedirect()).open(Request(row['url']+path,headers=headers,data=data),timeout=4) as response:
   raw=response.read(4194305)
   if len(raw)>4194304:raise ValueError('Response limit')
   if row['type']=='plex':
@@ -1129,7 +1129,7 @@ def media90_get(row,operation):
    if b'\x00' in raw or b'<!' in raw:raise ValueError('Unsafe XML')
    root=ET.fromstring(raw)
    if root.tag!='MediaContainer':raise ValueError('Invalid Plex response')
-   return dict(root.attrib)
+   return media90_plex_xml(root)
   return json.loads(raw)
 
 def media90_library(row):
@@ -1141,7 +1141,10 @@ def media90_library(row):
  else:missing=sum(x.get('monitored') is True and x.get('hasFile') is not True for x in rows)
  queue=media90_get(row,'queue')
  if not isinstance(queue,dict):raise ValueError('Invalid queue')
- return {'library':len(rows),'monitored':sum(x.get('monitored') is True for x in rows),'missing':missing,'queue':max(0,int(queue.get('totalRecords',0)))}
+ return {'library':len(rows),'monitored':sum(x.get('monitored') is True for x in rows),'missing':missing,
+  'queue':max(0,int(queue.get('totalRecords',0))),
+  'library_items':[dict(media90_fields(row,x,{'title':'title','status':'status'}),id=x.get('id') if type(x.get('id')) is int else None,monitored=x.get('monitored') is True) for x in rows[:50]],
+  'queue_items':[media90_fields(row,x,{'title':'title','state':'status','tracking':'trackedDownloadStatus','stage':'trackedDownloadState','protocol':'protocol'}) for x in queue.get('records',[])[:20] if isinstance(x,dict)]}
 
 
 def media90_calendar_path(row):
@@ -1153,73 +1156,144 @@ def media90_calendar_path(row):
 def media90_calendar(row):
  data=media90_get(row,'calendar')
  if not isinstance(data,list):raise ValueError('Invalid calendar')
- return [{'title':str(x.get('title',''))[:160],'date':str(x.get('airDateUtc') or x.get('digitalRelease') or x.get('physicalRelease') or x.get('inCinemas') or '')[:40]} for x in data[:100] if isinstance(x,dict)]
+ return [{'title':media90_text(row,x.get('seriesTitle') or x.get('title')),'date':str(x.get('airDateUtc') or x.get('digitalRelease') or x.get('physicalRelease') or x.get('inCinemas') or '')[:40]} for x in data[:100] if isinstance(x,dict)]
 def media90_indexers(row):
  data=media90_get(row,'indexers')
  if not isinstance(data,list):raise ValueError('Invalid indexers')
- return {'total':len(data),'enabled':sum(x.get('enable') is True for x in data if isinstance(x,dict))}
+ result={'total':len(data),'enabled':sum(x.get('enable') is True for x in data if isinstance(x,dict))}
+ try:
+  status=media90_get(row,'indexer_status')
+  by_id={x.get('indexerId'):x for x in status[:200] if isinstance(x,dict)}
+  result['items']=[dict(media90_fields(row,x,{'name':'name','protocol':'protocol'}),enabled=x.get('enable') is True,
+    **media90_fields(row,by_id.get(x.get('id'),{}),{'blocked_until':'disabledTill','last_failure':'mostRecentFailure'})) for x in data[:50] if isinstance(x,dict)]
+ except Exception as ex:result['status_error']=media90_error(ex)
+ return result
 
 
-def media90_qbit(row):
+def media90_qbit(row,health_only=False,command=None):
  from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,HTTPCookieProcessor,Request
  from urllib.parse import urlencode
+ from urllib.error import HTTPError
  from http.cookiejar import CookieJar
+ import re
  class NoRedirect(HTTPRedirectHandler):
   def redirect_request(self,*a,**kw):return None
+ row=media90_validate([row])[0]
+ if not row['enabled']:raise ValueError('Disabled')
  user,sep,password=row['token'].partition(':')
- if not sep or not user or not password:raise ValueError('qBittorrent requires username:password')
+ if not sep or not user or not password:raise PermissionError('Missing credentials')
  opener=build_opener(ProxyHandler({}),NoRedirect(),HTTPCookieProcessor(CookieJar()))
  headers={'Referer':row['url']+'/'}
- with opener.open(Request(row['url']+'/api/v2/auth/login',data=urlencode({'username':user,'password':password}).encode(),headers=headers),timeout=4) as response:
-  if response.read(64).strip()!=b'Ok.':raise ValueError('Login failed')
- with opener.open(Request(row['url']+'/api/v2/transfer/info',headers=headers),timeout=4) as response:
-  data=json.loads(response.read(65536))
- result={k:max(0,int(data.get(k,0))) for k in ('dl_info_speed','up_info_speed','dl_info_data','up_info_data')}
+ def api(path,body=None,limit=65536):
+  data=urlencode(body).encode() if body is not None else None
+  with opener.open(Request(row['url']+'/api/v2/'+path,data=data,headers=headers),timeout=4) as response:
+   raw=response.read(limit+1)
+   if len(raw)>limit:raise ValueError('qBittorrent response limit')
+   return raw
+ if api('auth/login',{'username':user,'password':password},64).strip()!=b'Ok.':raise PermissionError('Login failed')
  try:
-  with opener.open(Request(row['url']+'/api/v2/torrents/info?limit=50&sort=added_on&reverse=true',headers=headers),timeout=4) as response:
-   raw=response.read(1048577)
-   if len(raw)>1048576:raise ValueError('Torrent response limit')
-   torrents=json.loads(raw)
-   if not isinstance(torrents,list):raise ValueError('Invalid torrents')
-   result['torrents']=[{'name':str(x.get('name',''))[:160],'state':str(x.get('state',''))[:40],'progress':max(0,min(1,float(x.get('progress',0)))),'eta':int(x.get('eta',0)),'ratio':float(x.get('ratio',0)),'dl_speed':max(0,int(x.get('dlspeed',0))),'up_speed':max(0,int(x.get('upspeed',0)))} for x in torrents[:50] if isinstance(x,dict)]
- except Exception:result['torrent_error']='Torrent list unavailable'
- finally:
+  if command:
+   action,ident=command
+   if not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}',ident):raise ValueError('Invalid hash')
+   endpoint={'pause':'stop','resume':'start','delete':'delete'}[action]
+   body={'hashes':ident}
+   if action=='delete':body['deleteFiles']='false'
+   try:api('torrents/'+endpoint,body)
+   except HTTPError as ex:
+    if action=='delete' or ex.code not in (404,405):raise
+    api('torrents/'+action,body)
+   return {}
+  data=json.loads(api('transfer/info'))
+  if not isinstance(data,dict):raise ValueError('Invalid transfer response')
+  result={k:max(0,int(data.get(k,0))) for k in ('dl_info_speed','up_info_speed','dl_info_data','up_info_data')}
+  if health_only:return result
   try:
-   with opener.open(Request(row['url']+'/api/v2/auth/logout',data=b'',headers=headers),timeout=4) as response:response.read(64)
+   torrents=json.loads(api('torrents/info?limit=50&sort=added_on&reverse=true',limit=1048576))
+   if not isinstance(torrents,list):raise ValueError('Invalid torrents')
+   result['torrents']=[{'hash':x.get('hash') if re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}',str(x.get('hash',''))) else None,
+    'name':media90_text(row,x.get('name')),'state':media90_text(row,x.get('state'),40),
+    'progress':max(0,min(1,float(x.get('progress',0)))),'eta':int(x.get('eta',0)),
+    'ratio':media90_finite(x.get('ratio',0)),'dl_speed':max(0,int(x.get('dlspeed',0))),
+    'up_speed':max(0,int(x.get('upspeed',0)))} for x in torrents[:50] if isinstance(x,dict)]
+  except Exception as ex:result['torrent_error']=media90_error(ex)
+  return result
+ finally:
+  try:api('auth/logout',{},64)
   except Exception:pass
+
+def media90_finite(value):
+ import math
+ n=float(value)
+ return n if math.isfinite(n) else 0
+
+def media90_text(row,value,limit=160):
+ value=str(value or '')
+ for secret in [row['token'],*(row['token'].split(':',1)[1:] if row['type']=='qbittorrent' else [])]:
+  if secret:value=value.replace(secret,'[скрыто]')
+ return value[:limit]
+
+def media90_fields(row,data,keys):
+ return {public:media90_text(row,data.get(raw)) for public,raw in keys.items()}
+
+def media90_plex_xml(node,depth=0):
+ result=dict(node.attrib)
+ if depth>=3:return result
+ for tag in ('Video','Track','Directory','Player','Session','TranscodeSession'):
+  children=[media90_plex_xml(child,depth+1) for child in list(node.iterfind(tag))[:50]]
+  if children:result[tag]=children
  return result
 
 def media90_playback(row):
  sessions=media90_get(row,'sessions');libraries=media90_get(row,'libraries')
  if row['type']=='plex':
-  return {'active':int(sessions.get('size',0)),'libraries':int(libraries.get('size',0))}
+  if not isinstance(sessions,dict) or not isinstance(libraries,dict):raise ValueError('Invalid Plex response')
+  active=(sessions.get('Metadata') or sessions.get('Video',[])+sessions.get('Track',[]))[:50]
+  folders=(libraries.get('Directory') or libraries.get('Metadata',[]))[:50]
+  def nested(item,key):
+   v=item.get(key)
+   return v[0] if isinstance(v,list) and v else v if isinstance(v,dict) else {}
+  return {'active':int(sessions.get('size',len(active))),'libraries':int(libraries.get('size',len(folders))),
+   'transcoding':sum(bool(x.get('TranscodeSession')) for x in active),
+   'sessions':[dict(media90_fields(row,x,{'title':'title'}),**media90_fields(row,nested(x,'Player'),{'client':'title','state':'state'}),transcoding=bool(x.get('TranscodeSession'))) for x in active],
+   'folders':[media90_fields(row,x,{'title':'title','type':'type'}) for x in folders]}
  if not isinstance(sessions,list) or not isinstance(libraries,list):raise ValueError('Invalid playback response')
- active=[x for x in sessions if isinstance(x,dict) and x.get('NowPlayingItem')]
- return {'active':len(active),'libraries':len(libraries),'transcoding':sum(bool(x.get('TranscodingInfo')) for x in active)}
+ active=[x for x in sessions if isinstance(x,dict) and isinstance(x.get('NowPlayingItem'),dict)]
+ return {'active':len(active),'libraries':len(libraries),'transcoding':sum(bool(x.get('TranscodingInfo')) for x in active),
+  'sessions':[dict(media90_fields(row,x['NowPlayingItem'],{'title':'Name'}),client=media90_text(row,x.get('Client') or x.get('DeviceName')),state='paused' if (x.get('PlayState') or {}).get('IsPaused') else 'playing',transcoding=bool(x.get('TranscodingInfo'))) for x in active[:50]],
+  'folders':[media90_fields(row,x,{'title':'Name','type':'CollectionType'}) for x in libraries[:50] if isinstance(x,dict)]}
+
 def media90_probe(row):
  start=time.monotonic()
  result={'id':row['id'],'state':'disabled'}
  if not row['enabled']:return result
  if row['type']=='qbittorrent':
   try:result.update(state='ok',transfer=media90_qbit(row))
-  except Exception as ex:result.update(state='error',error=type(ex).__name__)
+  except Exception as ex:result.update(state='error',error=media90_error(ex))
   result['ms']=round((time.monotonic()-start)*1000)
   return result
  if row['type'] not in MEDIA90_ROUTES:return dict(result,state='unsupported')
  try:
   data=media90_get(row,'health')
   if not isinstance(data,dict):raise ValueError('Invalid response')
-  result.update(state='ok',version=str(data.get('version',data.get('Version','')))[:40])
+  result.update(state='ok',version=media90_text(row,data.get('version',data.get('Version','')),40))
   if row['type'] in ('sonarr','radarr'):
-   try:result['media']=media90_library(row);result['calendar']=media90_calendar(row)
-   except Exception as ex:result['media_error']=type(ex).__name__
+   try:result['media']=media90_library(row)
+   except Exception as ex:result['media_error']=media90_error(ex)
+   try:result['calendar']=media90_calendar(row)
+   except Exception as ex:result['calendar_error']=media90_error(ex)
+   try:
+    warnings=media90_get(row,'warnings')
+    if not isinstance(warnings,list):raise ValueError('Invalid health response')
+    # Never echo health messages or failure payloads. Some installations include API URLs.
+    result['warnings']=[media90_fields(row,x,{'source':'source','severity':'type'}) for x in warnings[:30] if isinstance(x,dict)]
+   except Exception as ex:result['warnings_error']=media90_error(ex)
   if row['type'] in ('jellyfin','plex'):
    try:result['playback']=media90_playback(row)
-   except Exception as ex:result['media_error']=type(ex).__name__
+   except Exception as ex:result['media_error']=media90_error(ex)
   if row['type']=='prowlarr':
    try:result['indexers']=media90_indexers(row)
-   except Exception as ex:result['media_error']=type(ex).__name__
- except Exception as ex:result.update(state='error',error=type(ex).__name__)
+   except Exception as ex:result['media_error']=media90_error(ex)
+ except Exception as ex:result.update(state='error',error=media90_error(ex))
  result['ms']=round((time.monotonic()-start)*1000)
  return result
 
@@ -1234,33 +1308,126 @@ def media90_events(old,result):
  return events[-200:]
 
 
-def media90_recovery(rows,result,old):
- # Root-only opt-in policy. Never accept container names from the web.
- p=S/'media90-recovery.json'
- if not p.exists():return []
- st=p.lstat()
- if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077 or st.st_size>8192:raise ValueError('Unsafe recovery policy')
- policy=json.loads(p.read_text())
- if not isinstance(policy,dict):raise ValueError('Invalid recovery policy')
- allowed={'sonarr':'sonarr','radarr':'radarr','prowlarr':'prowlarr','qbittorrent':'qbittorrent','jellyfin':'jellyfin','plex':'plex'}
- previous={x['id']:x for x in old.get('recovery',[])}
- states={x['id']:x['state'] for x in result['services']}
- now=result['t'];out=[]
+def media90_recovery(rows,result,policy):
+ # Persist the attempt before executing Docker. A crash leaves it pending.
+ now=result['t']
+ journal=media90_private('media90-recovery-state.json',{},131072)
+ services={x['id']:x for x in result['services']}
+ graph={x['id']:x for x in result['dependencies']}
+ updated={}
+ attempted=False
+ def save():atomic(S/'media90-recovery-state.json',json.dumps(journal).encode())
  for row in rows:
-  ident=row['id'];container=allowed[row['type']]
-  if not row['enabled'] or policy.get(ident) is not True:continue
-  # Only the explicitly configured local endpoint and canonical container.
-  if row['url'].split('://',1)[1].split(':',1)[0]!=policy.get('local_ip'):continue
-  prior=previous.get(ident,{})
-  attempts=[t for t in prior.get('attempts',[]) if 0<=now-t<86400]
-  failures=prior.get('failures',0)+1 if states.get(ident)=='error' else 0
-  item={'id':ident,'failures':failures,'attempts':attempts,'state':'watching'}
-  if failures>=3 and len(attempts)<3 and (not attempts or now-attempts[-1]>=900):
-   # Do not restart stopped containers or cascade across services.
-   if any(x.get('state')=='attempted' for x in out):out.append(item);continue
-   item['state']='eligible'
-  out.append(item)
- return out
+  ident=row['id']
+  settings=policy.get(ident,{})
+  container=settings.get('container')
+  item=journal.setdefault(ident,{'attempts':[],'failures':0})
+  binding=[row['url'],row['type'],container]
+  if item.get('binding')!=binding:
+   item.update(binding=binding,failures=0,pending=False,state='watching',checked=0)
+  attempts=[t for t in item['attempts'] if 0<=now-t<86400]
+  item['attempts']=attempts
+  if not (row['enabled'] and container and settings.get('recover')):
+   item.update(failures=0,pending=False,state='disabled')
+   continue
+  if 0<=now-item.get('checked',0)<55:
+   updated[ident]={k:item[k] for k in ('attempts','failures','state')}
+   continue
+  item['checked']=now
+  probe=services[ident]
+  # Auth, protocol, and upstream dependency failures are ineligible.
+  isolated=graph[ident]['state']=='error' and probe.get('error') in ('connection','timeout') and result['host'].get('docker_error') is None
+  if item.get('pending'):
+   state='recovery_unknown'
+   try:
+    after=media90_container(container)
+    if 0<=now-attempts[-1]<=300 and list(after[:3])==item.get('expected'):
+     state='recovery_confirmed' if probe['state']=='ok' else 'recovery_failed'
+   except Exception:pass
+   item.update(pending=False,state=state,failures=0)
+   save()
+   result.setdefault('recovery_events',[]).append((ident,state))
+  else:
+   item['failures']=min(20,item['failures']+1) if isolated else 0
+   item['state']='watching'
+   if item['failures']>=settings.get('failures',3):
+    if len(attempts)>=settings.get('daily',3):item['state']='rate_limited'
+    elif attempts and now-attempts[-1]<settings.get('cooldown',900):item['state']='cooldown'
+    elif not attempted:
+     try:
+      before=media90_container(container)
+      if before[1]!='running' or not media90_binding(before,row) or (R/'media90.request').exists():
+       item['state']='skipped'
+      else:
+       try:media90_health(row)
+       except Exception as ex:
+        if media90_error(ex) in ('timeout','connection') and media90_container(container)==before:
+         attempted=True
+         attempts.append(now)
+         item.update(pending=True,expected=None,state='restart_pending',failures=0)
+         save()
+         try:
+          after=media90_docker(container,'restart',before)
+          item.update(expected=list(after[:3]),state='restarted')
+         except Exception:
+          item.update(pending=False,state='restart_failed')
+         save()
+         result.setdefault('recovery_events',[]).append((ident,item['state']))
+       else:item['failures']=0
+     except Exception:item['state']='skipped'
+  updated[ident]={k:item[k] for k in ('attempts','failures','state')}
+ # Keep attempt limits across temporary removal and re-addition.
+ for ident in list(journal):
+  if ident not in services and not any(0<=now-t<86400 for t in journal[ident]['attempts']):del journal[ident]
+ if journal:save()
+ return [dict(id=ident,**item) for ident,item in updated.items()]
+
+def media90_dependencies(rows,services,host,policy):
+ base={
+  '@dashboard':{'name':'Dashboard','state':'ok','hint':'Проверьте HTTP и журнал Dashboard'},
+  '@docker':{'name':'Docker','state':'error' if host.get('docker_error') else 'ok','hint':'Проверьте службу Docker на ZimaOS'},
+ }
+ checks=host.get('checks',{})
+ for ident,name,hint in [
+  ('@network','Сеть','Проверьте маршрут и доступность локальной сети'),
+  ('@dns','DNS','Проверьте системный резолвер'),
+  ('@proxy','VLESS HTTP','Проверьте прокси и профиль VLESS'),
+  ('@srp','Russian Search Proxy','Проверьте SRP и его зависимости')]:
+  base[ident]={'name':name,'state':checks.get(ident,'unknown'),'hint':hint}
+ nodes={ident:dict(id=ident,requires=[],**node) for ident,node in base.items()}
+ states={x['id']:x for x in services}
+ for row in rows:
+  ident=row['id']
+  node=states[ident]
+  nodes[ident]=dict(id=ident,name=row['name'],state=node['state'],error=node.get('error'),
+                    requires=policy.get(ident,{}).get('requires',[]),
+                    hint='Проверьте URL, порт и credentials интеграции')
+ from functools import lru_cache
+ @lru_cache(maxsize=64)
+ def roots(ident):
+  node=nodes.get(ident)
+  if not node:return [ident]
+  if node['state'] in ('ok','disabled'):return []
+  if node.get('causes'):return node['causes']
+  failed=[root for dep in node['requires'] for root in roots(dep)]
+  return failed or [ident]
+ causes={i:sorted({root for dep in node['requires'] for root in roots(dep)}) for i,node in nodes.items() if node['state']=='error'}
+ for ident,node in nodes.items():
+  node['impact']=[k for k,v in nodes.items() if ident in v['requires']]
+  if node['state']=='error':
+   upstream=causes[ident]
+   if upstream:node.update(state='blocked',causes=upstream)
+ return list(nodes.values())
+
+def media90_checks():
+ import socket
+ def tcp(host,port):
+  with socket.create_connection((host,port),timeout=2):pass
+ def dns():socket.getaddrinfo('api.themoviedb.org',443,socket.AF_INET)
+ def srp():diag84_http(rotation82_base()+'/health')
+ routes={'@dns':dns,'@proxy':lambda:tcp('192.168.1.94',9000),'@srp':srp}
+ result={key:diag84_probe(key,fn)['state'] for key,fn in routes.items()}
+ return result
 
 def media90_poll(rows,now):
  from concurrent.futures import ThreadPoolExecutor
@@ -1268,15 +1435,24 @@ def media90_poll(rows,now):
  p=S/'media90.poll'
  try:old=json.loads(p.read_text())
  except (OSError,ValueError):old={}
- if 0<=now-old.get('t',0)<60:return old
+ if not old.get('force_refresh') and 0<=now-old.get('t',0)<60:return old
  with ThreadPoolExecutor(max_workers=4) as pool:
   result={'t':now,'services':list(pool.map(media90_probe,rows))}
  result['events']=media90_events(old,result)
- try:result['recovery']=media90_recovery(rows,result,old)
- except Exception:result['recovery_error']='Invalid recovery policy'
  result['host']=media90_host()
- result['dependencies']=media90_dependencies(rows,result['services'])
- try:result['analytics']=media90_history(result)
+ if rows:
+  result['host']['checks']=media90_checks()
+  result['host']['checks']['@network']='ok' if any(r['state']=='ok' for r in result['services']) else 'unknown'
+ try:policy,allowed=media90_policy(rows)
+ except (OSError,ValueError,TypeError):
+  policy,allowed={},[]
+  result['recovery_error']='Invalid host policy'
+ result['host']['controllable']=allowed
+ result['dependencies']=media90_dependencies(rows,result['services'],result['host'],policy)
+ result['recovery']=media90_recovery(rows,result,policy)
+ try:
+  result['analytics']=media90_history(result)
+  media90_incidents(result,old)
  except Exception:result['analytics_error']='History unavailable'
  atomic(p,json.dumps(result).encode())
  return result
@@ -1292,6 +1468,100 @@ def media90_command(args):
  print('Media registry saved: '+str(len(rows)))
 
 
+
+def media90_db():
+ import sqlite3
+ p=S/'media90.sqlite'
+ fd=os.open(p,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+ os.close(fd)
+ db=sqlite3.connect(p,timeout=3)
+ db.execute('CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,t REAL,service TEXT,category TEXT,state TEXT,seen INTEGER DEFAULT 0)')
+ db.execute('CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY,service TEXT,started REAL,ended REAL)')
+ db.execute('CREATE UNIQUE INDEX IF NOT EXISTS incident_open ON incidents(service) WHERE ended IS NULL')
+ return db
+
+def media90_ack(ident):
+ from contextlib import closing
+ import re
+ if not isinstance(ident,str) or not re.fullmatch('[a-f0-9]{32}',ident):raise ValueError('Invalid notification ID')
+ with closing(media90_db()) as db,db:db.execute('UPDATE notifications SET seen=1 WHERE id=?',(ident,))
+
+def media90_notify(event):
+ import re
+ from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
+ from urllib.parse import urlsplit,urlencode
+ class NoRedirect(HTTPRedirectHandler):
+  def redirect_request(self,*args,**kwargs):return None
+ config=media90_private('media90-notify.json',{},8192)
+ text='Dashboard '+event['service']+': '+event['state']
+ opener=build_opener(ProxyHandler({}),NoRedirect())
+ requests=[]
+ telegram=config.get('telegram')
+ if telegram:
+  key=telegram.get('token','')
+  chat=str(telegram.get('chat',''))
+  if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',key) or not re.fullmatch(r'-?[0-9]+|@[A-Za-z0-9_]+',chat):raise ValueError('Invalid Telegram credentials')
+  requests.append(Request('https://api.telegram.org/bot'+key+'/sendMessage',urlencode({'chat_id':chat,'text':text}).encode()))
+ url=config.get('webhook')
+ if url:
+  parts=urlsplit(url)
+  if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.fragment:
+   raise ValueError('Invalid webhook endpoint')
+  headers={'Content-Type':'application/json'}
+  token=config.get('webhook_token')
+  if token:headers['Authorization']='Bearer '+token
+  requests.append(Request(url,data=json.dumps(event).encode(),headers=headers))
+ failed=False
+ for request in requests:
+  try:
+   with opener.open(request,timeout=4) as response:response.read(64)
+  except Exception:failed=True
+ if failed:raise RuntimeError('Notification delivery failed')
+
+def media90_incidents(result,old):
+ from contextlib import closing
+ import uuid
+ now=result['t']
+ events=[]
+ with closing(media90_db()) as db,db:
+  def log(service,category,state):
+   event=dict(id=uuid.uuid4().hex,t=now,service=service,category=category,state=state)
+   db.execute('INSERT INTO notifications(id,t,service,category,state) VALUES (:id,:t,:service,:category,:state)',event)
+   events.append(event)
+  for node in result['dependencies']:
+   ident,state=node['id'],node['state']
+   open_incident=db.execute('SELECT id FROM incidents WHERE service=? AND ended IS NULL',(ident,)).fetchone()
+   if state=='error' and not open_incident:
+    db.execute('INSERT INTO incidents VALUES (?,?,?,NULL)',(uuid.uuid4().hex,ident,now))
+    log(ident,'integration','unavailable')
+   if open_incident and state=='ok':
+    db.execute('UPDATE incidents SET ended=? WHERE id=?',(now,open_incident[0]))
+    log(ident,'integration','available')
+  for ident,state in result.get('recovery_events',[]):log(ident,'recovery',state)
+  previous={x['Names']:x['State'] for x in old.get('host',{}).get('containers',[])}
+  for container in result['host'].get('containers',[]):
+   name,state=container['Names'],container['State']
+   if name in previous and previous[name]!=state:log(name,'docker',state)
+  present={node['id'] for node in result['dependencies'] if node['state']!='disabled'}
+  for ident,service in db.execute('SELECT id,service FROM incidents WHERE ended IS NULL').fetchall():
+   if service not in present:db.execute('DELETE FROM incidents WHERE id=?',(ident,))
+  cutoff=now-30*86400
+  db.execute('DELETE FROM notifications WHERE t<?',(cutoff,))
+  db.execute('DELETE FROM incidents WHERE ended<?',(cutoff,))
+  rows=db.execute('SELECT id,t,service,category,state,seen FROM notifications ORDER BY t DESC,rowid DESC LIMIT 200').fetchall()
+  incidents=db.execute('SELECT id,service,started,ended FROM incidents ORDER BY started DESC LIMIT 200').fetchall()
+  metrics=db.execute("""WITH history AS (
+   SELECT service,started,ended,LAG(ended) OVER(PARTITION BY service ORDER BY started) AS prior_end
+   FROM incidents WHERE ended IS NOT NULL)
+   SELECT service,AVG(ended-started),AVG(started-prior_end) FROM history GROUP BY service""").fetchall()
+ result['notifications']=[dict(zip(('id','t','service','category','state','seen'),x)) for x in rows]
+ result['incidents']=[dict(zip(('id','service','started','ended'),x)) for x in incidents]
+ result['reliability']=[dict(zip(('id','mttr','mtbf'),x)) for x in metrics]
+ # Limit synchronous deliveries per poll. All events remain in SQLite.
+ important=sorted(events,key=lambda e:e['category']!='recovery')
+ for event in important[:3]:
+  try:media90_notify(event)
+  except Exception:result['notification_error']='Delivery failed'
 
 def media90_history(result):
  import sqlite3
@@ -1322,37 +1592,201 @@ def media90_host():
   result['containers']=[{k:str(x.get(k,''))[:160] for k in ('Names','State','Status')} for x in (json.loads(line) for line in raw.splitlines()[:100])]
  except Exception:result['docker_error']='Docker unavailable'
  return result
-def media90_dependencies(rows,services):
- states={x['id']:x.get('state','unknown') for x in services}
- kinds={}
- for row in rows:
-  if row['enabled']:kinds.setdefault(row['type'],[]).append(states.get(row['id'],'unknown'))
- return [{'type':kind,'state':'ok' if all(x=='ok' for x in values) else 'degraded' if any(x=='error' for x in values) else 'unknown'} for kind,values in sorted(kinds.items())]
+def media90_private(name, default, limit=65536):
+ p=S/name
+ try:
+  fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+ except FileNotFoundError:return default
+ with os.fdopen(fd,'rb') as stream:
+  st=os.fstat(stream.fileno())
+  if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077:raise ValueError('Unsafe host configuration')
+  raw=stream.read(limit+1)
+  if len(raw)>limit:raise ValueError('Host configuration too large')
+  return json.loads(raw)
 
+def media90_policy(rows):
+ import re
+ policy=media90_private('media90-control.json',{})
+ if not isinstance(policy,dict) or set(policy)-{'services','containers'}:raise ValueError('Invalid policy')
+ items=policy.get('services',{})
+ containers=policy.get('containers',[])
+ valid_name=lambda name:isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name) and name not in (C,'vless-to-http',SRP_CONTAINER)
+ if not isinstance(containers,list) or len(containers)>24 or not all(map(valid_name,containers)):raise ValueError('Invalid container allowlist')
+ known={r['id'] for r in rows}
+ if not isinstance(items,dict) or len(items)>24:raise ValueError('Invalid services')
+ names=set()
+ for ident,item in items.items():
+  if not isinstance(item,dict) or set(item)-{'container','requires','recover','failures','cooldown','daily'}:raise ValueError('Invalid service policy')
+  name=item.get('container')
+  if name is not None:
+   if not valid_name(name) or name in names:raise ValueError('Invalid container binding')
+   names.add(name)
+  requires=item.get('requires',[])
+  if not isinstance(requires,list) or len(requires)>24 or any(not isinstance(x,str) or x==ident for x in requires):raise ValueError('Invalid dependencies')
+  if type(item.get('recover',False)) is not bool:raise ValueError('Invalid recovery flag')
+  for key,default,low,high in [('failures',3,3,20),('cooldown',900,900,86400),('daily',3,1,3)]:
+   value=item.get(key,default)
+   if type(value) is not int or not low<=value<=high:raise ValueError('Invalid recovery limit')
+ def visit(ident,chain,done):
+  if ident in chain:raise ValueError('Dependency cycle')
+  if ident not in done:
+   for dep in items.get(ident,{}).get('requires',[]):visit(dep,chain|{ident},done)
+   done.add(ident)
+ done=set()
+ for ident in known:visit(ident,set(),done)
+ return items,containers
+
+def media90_container(name):
+ import re
+ raw=subprocess.check_output(['docker','inspect','--type','container','--format',
+  '{{.Id}} {{.State.Status}} {{.State.StartedAt}} {{json .NetworkSettings.Ports}}',name],
+  timeout=5,text=True,stderr=subprocess.DEVNULL)
+ cid,state,started,ports=raw.strip().split(maxsplit=3)
+ if not re.fullmatch(r'[a-f0-9]{64}',cid):raise ValueError('Invalid container identity')
+ return cid,state,started,json.loads(ports) or {}
+
+def media90_binding(snapshot,row):
+ from urllib.parse import urlsplit
+ endpoint=urlsplit(row['url'])
+ addresses=json.loads(subprocess.check_output(['ip','-j','-4','address','show'],timeout=3,stderr=subprocess.DEVNULL))
+ if not any(addr.get('local')==endpoint.hostname for link in addresses for addr in link.get('addr_info',[])):return False
+ return any(binding.get('HostPort')==str(endpoint.port) and binding.get('HostIp') in ('0.0.0.0',endpoint.hostname)
+            for bindings in snapshot[3].values() for binding in (bindings or []))
+
+def media90_docker(name,action,before=None):
+ if action not in ('start','stop','restart'):raise ValueError('Invalid Docker action')
+ current=media90_container(name)
+ if before is not None and current!=before:raise ValueError('Container changed')
+ if action=='restart' and current[1]!='running':raise ValueError('Container stopped')
+ target='exited' if action=='stop' else 'running'
+ if current[1]==target and action!='restart':return current
+ subprocess.run(['docker',action,current[0]],check=True,timeout=35,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ after=media90_container(name)
+ if after[0]!=current[0] or after[1]!=target or (action=='restart' and after[2]==current[2]):
+  raise RuntimeError('Container state unconfirmed')
+ return after
+
+def media90_error(ex):
+ import socket, urllib.error
+ if isinstance(ex,PermissionError):return 'authorization'
+ if isinstance(ex,urllib.error.HTTPError):
+  if ex.code in (401,403):return 'authorization'
+  if 300<=ex.code<400:return 'redirect'
+  return 'http_'+str(ex.code)
+ reason=getattr(ex,'reason',ex)
+ if isinstance(reason,TimeoutError):return 'timeout'
+ if isinstance(reason,socket.gaierror):return 'dns'
+ if isinstance(ex,OSError) or isinstance(reason,OSError):return 'connection'
+ return 'invalid_response'
+
+def media90_health(row):
+ if row['type']=='qbittorrent':return media90_qbit(row,health_only=True)
+ data=media90_get(row,'health')
+ if not isinstance(data,dict):raise ValueError('Invalid response')
+ return data
+
+def media90_claim(d):
+ import re
+ if not isinstance(d,dict) or not 0<=time.time()-d.get('t',0)<180:raise ValueError('Expired request')
+ request_id=d.get('request_id')
+ if request_id is None and 'instance' in d:
+  request_id=hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest()[:32]
+ if not isinstance(request_id,str) or not re.fullmatch(r'[a-f0-9]{32}',request_id):raise ValueError('Invalid request ID')
+ previous=media90_private('media90-commands.json',[])
+ now=time.time()
+ previous=[x for x in previous if 0<=now-x[0]<600][-127:]
+ fingerprint=None
+ if d.get('operation') in ('torrent','docker','refresh_media'):
+  fingerprint=hashlib.sha256(json.dumps([d.get(k) for k in ('operation','action','id','hash','container','media_id')]).encode()).hexdigest()
+ if any(x[1]==request_id or fingerprint and len(x)>2 and x[2]==fingerprint and now-x[0]<30 for x in previous):
+  raise ValueError('Duplicate request')
+ atomic(S/'media90-commands.json',json.dumps(previous+[[now,request_id,fingerprint]]).encode())
+ return request_id
 
 def media90_apply():
+ import re
  p=R/'media90.request'
- if not p.exists():return
  try:
-  if p.is_symlink() or not p.is_file() or p.stat().st_size>8192:raise ValueError('Invalid request')
-  d=json.loads(p.read_text())
-  if not 0<=time.time()-d['t']<180:raise ValueError('Expired request')
+  fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+ except FileNotFoundError:return
+ except OSError:
+  p.unlink(missing_ok=True)
+  return
+ result={'t':time.time(),'state':'failed'}
+ try:
+  with os.fdopen(fd,'rb') as stream:
+   st=os.fstat(stream.fileno())
+   if not stat.S_ISREG(st.st_mode) or st.st_mode&0o077:raise ValueError('Unsafe request')
+   raw=stream.read(8193)
+  if len(raw)>8192:raise ValueError('Request too large')
+  d=json.loads(raw)
+  result['request_id']=media90_claim(d)
   rows=media90_registry()
-  row=d['instance']
-  old=next((x for x in rows if x['id']==row['id']),None)
-  if old and not row.get('token'):
-   if row['url'].rstrip('/')!=old['url'] or row['type']!=old['type']:raise ValueError('New endpoint requires explicit credentials')
-   row['token']=old['token']
-  rows=media90_validate([x for x in rows if x['id']!=row['id']]+[row])
-  atomic(S/'media90.json',json.dumps(rows).encode(),0o600)
-  (S/'media90.poll').unlink(missing_ok=True)
- finally:p.unlink(missing_ok=True)
+  operation=d.get('operation','save')
+  if operation=='save':
+   row=media90_validate([d['instance']])[0]
+   old=next((x for x in rows if x['id']==row['id']),None)
+   if old and not row['token']:
+    if (row['url'],row['type'])!=(old['url'],old['type']):raise PermissionError('Explicit credentials required')
+    row['token']=old['token']
+   rows=media90_validate([x for x in rows if x['id']!=row['id']]+[row])
+   if row['enabled']:media90_health(row)
+   atomic(S/'media90.json',json.dumps(rows).encode(),0o600)
+  elif operation=='delete':
+   if not any(x['id']==d.get('id') for x in rows):raise ValueError('Unknown integration')
+   atomic(S/'media90.json',json.dumps([x for x in rows if x['id']!=d['id']]).encode(),0o600)
+  elif operation=='docker':
+   policy,allowed=media90_policy(rows)
+   if d.get('container') not in allowed:raise PermissionError('Container not allowed')
+   after=media90_docker(d['container'],d.get('action'))
+   result['container_state']=after[1]
+   related={ident for ident,item in policy.items() if item.get('container')==d['container']}
+   for _ in range(24):
+    extended=related|{ident for ident,item in policy.items() if set(item.get('requires',[]))&related}
+    if extended==related:break
+    related=extended
+   result['health']=[]
+   for row in [row for row in rows if row['enabled'] and row['id'] in related][:6]:
+    try:media90_health(row);health='ok'
+    except Exception as ex:health=media90_error(ex)
+    result['health'].append(dict(id=row['id'],state=health))
+  elif operation=='refresh_media':
+   row=next((x for x in rows if x['id']==d.get('id') and x['enabled'] and x['type'] in ('sonarr','radarr')),None)
+   raw=d.get('media_id','')
+   if not row or not isinstance(raw,str) or not re.fullmatch('[1-9][0-9]{0,9}',raw):raise ValueError('Invalid media identifier')
+   kind,field=('RefreshSeries','seriesId') if row['type']=='sonarr' else ('RefreshMovie','movieId')
+   reply=media90_get(row,'command',{'name':kind,field:int(raw)})
+   if not isinstance(reply,dict) or not reply.get('id'):raise ValueError('Refresh unconfirmed')
+  elif operation=='torrent':
+   row=next((x for x in rows if x['id']==d.get('id') and x['enabled'] and x['type']=='qbittorrent'),None)
+   if not row or d.get('action') not in ('pause','resume','delete') or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}',d.get('hash','')):raise ValueError('Invalid torrent action')
+   media90_qbit(row,command=(d['action'],d['hash']))
+  elif operation=='read':
+   media90_ack(d.get('id'))
+  else:raise ValueError('Invalid operation')
+  result['state']='ok'
+  if operation=='read':
+   cached=media90_private('media90.poll',{},4194304)
+   for event in cached.get('notifications',[]):
+    if event['id']==d.get('id'):event['seen']=1
+   if cached:atomic(S/'media90.poll',json.dumps(cached).encode())
+  else:
+   cached=media90_private('media90.poll',{},4194304)
+   if cached:
+    cached['force_refresh']=True
+    atomic(S/'media90.poll',json.dumps(cached).encode())
+ except Exception as ex:
+  result['error']='forbidden' if isinstance(ex,PermissionError) else media90_error(ex)
+ finally:
+  atomic(S/'media90-action.json',json.dumps(result).encode())
+  p.unlink(missing_ok=True)
 
 def media90_tick():
  try:
   media90_apply()
   rows=media90_registry()
   state={'instances':media90_public(rows),'error':None}
+  state['command']=media90_private('media90-action.json',None)
   state.update(media90_poll(rows,time.time()))
  except Exception as ex:state={'instances':[],'error':type(ex).__name__}
  atomic(R/'media90.status',json.dumps(state).encode(),0o644)
