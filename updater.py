@@ -689,6 +689,8 @@ def history86_publish(now=None):
    points=db.execute("SELECT CAST(t/? AS INTEGER)*?,name,count(*),sum(state='ok'),sum(state='error'),avg(CASE WHEN state='ok' THEN ms END) FROM samples WHERE t>=? GROUP BY 1,2 ORDER BY 1,2 LIMIT 4000",(bucket,bucket,since)).fetchall()
    events=db.execute('SELECT t,event FROM events WHERE t>=? ORDER BY t DESC LIMIT 200',(since,)).fetchall()
    counts=dict(db.execute('SELECT event,count(*) FROM events WHERE t>=? GROUP BY event',(since,)).fetchall())
+   counts['restart_commands_ok']=counts.get('restarted',0)
+   counts['restart_commands_failed']=counts.get('restart_failed',0)
    periods[str(days)]={'services':[dict(name=n,total=a,ok=b,errors=c,availability=round(100*b/(b+c),2) if b+c else None,ms=round(m,1) if m is not None else None) for n,a,b,c,m in rows],'points':points,'events':events,'counts':counts}
  atomic(R/'history86.status',json.dumps(dict(t=now,periods=periods),ensure_ascii=False).encode())
 def history86_tick():
@@ -759,7 +761,7 @@ def recovery85_tick(now=None):
     except Exception:d['event']='restart_failed'
    else:d['failures']=0;d['event']=confirmed
  recovery85_save(d)
- if d['event']!=previous:history86_event(now,d['event'])
+ if d['event']!=previous or d['event'] in ('restarted','restart_failed'):history86_event(now,d['event'])
  if d['event'] in ('restarted','restart_failed','rate_limited') and d['event']!=previous:recovery85_notify(d['event'])
  elif d['event']=='ok' and previous in ('failed','restarted','restart_failed','rate_limited'):recovery85_notify('health restored')
 
