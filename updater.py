@@ -8,7 +8,13 @@ def atomic(p,b):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
-def status(msg):atomic(R/'update51.status',json.dumps({'updater_version':UPDATER_VERSION,'current':(S/'version').read_text().strip() if (S/'version').exists() else '5.2','auto':(S/'auto-install').exists(),'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
+def installed_updater_version():
+ try:
+  import re
+  m=re.search(r"^UPDATER_VERSION='([0-9.]+)'$", (S.parent/'updater.py').read_text(),re.M)
+  return m.group(1) if m else 'legacy'
+ except OSError:return UPDATER_VERSION
+def status(msg):atomic(R/'update51.status',json.dumps({'updater_version':installed_updater_version(),'current':(S/'version').read_text().strip() if (S/'version').exists() else '5.2','auto':(S/'auto-install').exists(),'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
 def history(action, before, target, result):
  p=R/'update-history.json'
  try:
