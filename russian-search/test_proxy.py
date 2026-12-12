@@ -35,6 +35,10 @@ class Tests(unittest.TestCase):
  def test_cache(self):
   with tempfile.TemporaryDirectory() as d,patch.object(proxy,'DB',d+'/cache.db'),patch.object(proxy,'TK','test'),patch.object(proxy,'fetch',side_effect=[json.dumps({'tv_results':[{'id':1}]}).encode(),json.dumps({'name':'Чернобыль'}).encode()]) as f:
    self.assertEqual(proxy.resolve({'tvdbid':'123'}),'Чернобыль');self.assertEqual(proxy.resolve({'tvdbid':'123'}),'Чернобыль');self.assertEqual(f.call_count,2)
+ def test_library_cache(self):
+  with patch.object(proxy,'library_cache',(0,[])),patch.object(proxy,'fetch',return_value=b'[{"title":"Test","tvdbId":1}]') as f:
+   self.assertEqual(proxy.series_rows(),proxy.series_rows())
+   self.assertEqual(f.call_count,1)
  def test_route(self):
   with patch.object(proxy,'tmdb_opener') as t,patch.object(proxy,'opener') as l:
    for m in (t,l): m.open.return_value.__enter__.return_value.read.return_value=b'ok'
