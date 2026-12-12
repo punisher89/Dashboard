@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='6.5'
+UPDATER_VERSION='6.5.1'
 HOST_NAMES=('updater.py','github_updates.py')
-def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status') else 0o600)
+def atomic(p,b,mode=None):
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -213,7 +213,7 @@ def srp_snapshot(dest):
 def srp_restore(dest):
  # Only code/image is rolled back; live settings and database are retained.
  b=(dest/'proxy.py').read_bytes()
- atomic(SRP_DIR/'proxy.py',b)
+ atomic(SRP_DIR/'proxy.py',b,mode=0o644)
  subprocess.run(['docker','tag',(dest/'image-tag').read_text(),(dest/'image-name').read_text()],check=True,timeout=15)
  srp_compose('up','-d','--no-build','--force-recreate')
  srp_health(srp_version(b))
@@ -238,10 +238,11 @@ def srp_update64(action):
     if backup.exists():shutil.rmtree(backup)
     os.replace(candidate,backup)
     try:
-     atomic(SRP_DIR/'proxy.py',data)
+     atomic(SRP_DIR/'proxy.py',data,mode=0o644)
      srp_compose('up','-d','--build','--force-recreate')
      srp_health(latest);state['message']='Update successful'
-    except Exception:
+    except Exception as ex:
+     state['failure']=type(ex).__name__
      marker.unlink(missing_ok=True)
      srp_restore(backup);state['message']='Update failed; previous version restored'
   state['current']=srp_version((SRP_DIR/'proxy.py').read_bytes())
