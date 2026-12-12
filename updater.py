@@ -1211,6 +1211,8 @@ def media90_poll(rows,now):
   result={'t':now,'services':list(pool.map(media90_probe,rows))}
  result['host']=media90_host()
  result['dependencies']=media90_dependencies(rows,result['services'])
+ try:result['analytics']=media90_history(result)
+ except Exception:result['analytics_error']='History unavailable'
  atomic(p,json.dumps(result).encode())
  return result
 
@@ -1224,6 +1226,18 @@ def media90_command(args):
  (S/'media90.poll').unlink(missing_ok=True)
  print('Media registry saved: '+str(len(rows)))
 
+
+
+def media90_history(result):
+ import sqlite3
+ p=S/'media90.sqlite'
+ fd=os.open(p,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600);os.close(fd)
+ with sqlite3.connect(p,timeout=3) as db:
+  db.execute('CREATE TABLE IF NOT EXISTS samples(t INTEGER,id TEXT,state TEXT,ms INTEGER,PRIMARY KEY(t,id))')
+  db.executemany('INSERT OR REPLACE INTO samples VALUES(?,?,?,?)',[(int(result['t']),x['id'],x['state'],x.get('ms')) for x in result['services']])
+  db.execute('DELETE FROM samples WHERE t<?',(int(result['t'])-30*86400,))
+  rows=db.execute("SELECT id,SUM(state='ok'),SUM(state='error'),AVG(CASE WHEN state='ok' THEN ms END) FROM samples WHERE t>=? GROUP BY id",(int(result['t'])-86400,)).fetchall()
+ return [{'id':i,'ok':ok,'errors':err,'avg_ms':round(ms) if ms is not None else None} for i,ok,err,ms in rows]
 
 def media90_host():
  import shutil
