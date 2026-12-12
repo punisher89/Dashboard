@@ -2,7 +2,7 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.8'
+UPDATER_VERSION='8.8.1'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status','history86.status') else 0o600)
@@ -794,7 +794,51 @@ def history86_db():
  p.chmod(0o600)
  db.execute('CREATE TABLE IF NOT EXISTS samples(t REAL, name TEXT, state TEXT, ms INTEGER, http INTEGER, PRIMARY KEY(t,name))')
  db.execute('CREATE TABLE IF NOT EXISTS events(t REAL PRIMARY KEY, event TEXT)')
+ db.execute('CREATE TABLE IF NOT EXISTS incidents88(id TEXT PRIMARY KEY, started REAL, ended REAL, outcome TEXT, attempts INTEGER DEFAULT 0, torznab TEXT DEFAULT \'not_checked\')')
+ db.execute('CREATE TABLE IF NOT EXISTS attempts88(incident TEXT, t REAL, outcome TEXT, PRIMARY KEY(incident,t))')
  return db
+def torznab881(instance):
+ try:
+  cfg=config81_read()
+  targets=rotation82_targets(rotation82_api(cfg,'/api/v3/indexer'),rotation82_base(),cfg['PROXY_KEY'])
+  targets=[r for r in targets if any(r.get(k) is True for k in ('enableRss','enableAutomaticSearch','enableInteractiveSearch'))][:1]
+  if not targets:return 'skipped'
+  from urllib.parse import urlencode
+  fields={f.get('name'):f.get('value') for f in targets[0]['fields']}
+  diag84_http(fields['baseUrl'].rstrip('/')+'/api?'+urlencode({'t':'caps','apikey':cfg['PROXY_KEY']}),xml=True)
+  return 'ok'
+ except Exception:return 'error'
+
+def incident881(d,now,state,instance,event):
+ # Analytics must never influence restart decisions.
+ try:
+  from contextlib import closing
+  import uuid
+  with closing(history86_db()) as db,db:
+   row=db.execute("SELECT id,started FROM incidents88 WHERE ended IS NULL ORDER BY started DESC LIMIT 1").fetchone()
+   if not row and state=='failed':
+    row=(uuid.uuid4().hex,now)
+    db.execute("INSERT INTO incidents88(id,started,outcome) VALUES(?,?,'open')",row)
+   if not row:return
+   ident=row[0]
+   if event in ('restarted','restart_failed','restart_pending'):
+    db.execute('INSERT OR IGNORE INTO attempts88 VALUES(?,?,?)',(ident,now,event))
+   if event in ('recovery_confirmed','recovery_failed','recovery_unknown') and d.get('attempts'):
+    db.execute('UPDATE attempts88 SET outcome=? WHERE incident=? AND t=?',(event,ident,d['attempts'][-1]))
+   db.execute('UPDATE incidents88 SET attempts=(SELECT count(*) FROM attempts88 WHERE incident=?) WHERE id=?',(ident,ident))
+   if state=='ok' or state=='skipped':
+    outcome='restored' if state=='ok' else 'unknown'
+    caps=torznab881(instance) if event=='recovery_confirmed' else 'not_checked'
+    db.execute('UPDATE incidents88 SET ended=?,outcome=?,torznab=? WHERE id=?',(now,outcome,caps,ident))
+ except Exception:pass
+
+def incident_summary881(db,since):
+ rows=db.execute('SELECT id,started,ended,outcome,attempts,torznab FROM incidents88 WHERE started>=? OR ended>=? OR ended IS NULL ORDER BY started DESC LIMIT 200',(since,since)).fetchall()
+ restored=[r for r in rows if r[3]=='restored' and r[2] is not None and r[2]>=since]
+ gaps=[b[1]-a[2] for a,b in zip(sorted(restored,key=lambda r:r[1]),sorted(restored,key=lambda r:r[1])[1:]) if b[1]>=a[2]]
+ counts=dict(db.execute("SELECT outcome,count(*) FROM attempts88 WHERE t>=? GROUP BY outcome",(since,)).fetchall())
+ ok=counts.get('recovery_confirmed',0); failed=counts.get('recovery_failed',0)+counts.get('restart_failed',0)
+ return dict(rows=rows,mttr=round(sum(r[2]-r[1] for r in restored)/len(restored),1) if restored else None,mtbf=round(sum(gaps)/len(gaps),1) if gaps else None,success=round(100*ok/(ok+failed),1) if ok+failed else None,attempt_counts=counts)
 def history86_record(result):
  try:
   with history86_db() as db:
@@ -811,6 +855,8 @@ def history86_publish(now=None):
  with history86_db() as db:
   db.execute('DELETE FROM samples WHERE t<?',(now-30*86400,))
   db.execute('DELETE FROM events WHERE t<?',(now-30*86400,))
+  db.execute('DELETE FROM attempts88 WHERE t<?',(now-30*86400,))
+  db.execute('DELETE FROM incidents88 WHERE ended<?',(now-30*86400,))
   periods={}
   for days in (1,7,30):
    since=now-days*86400
@@ -822,7 +868,7 @@ def history86_publish(now=None):
    for event in ('recovery_confirmed','recovery_failed','recovery_unknown'):counts.setdefault(event,0)
    counts['restart_commands_ok']=counts.get('restarted',0)
    counts['restart_commands_failed']=counts.get('restart_failed',0)
-   periods[str(days)]={'services':[dict(name=n,total=a,ok=b,errors=c,availability=round(100*b/(b+c),2) if b+c else None,ms=round(m,1) if m is not None else None) for n,a,b,c,m in rows],'points':points,'events':events,'counts':counts}
+   periods[str(days)]={'services':[dict(name=n,total=a,ok=b,errors=c,availability=round(100*b/(b+c),2) if b+c else None,ms=round(m,1) if m is not None else None) for n,a,b,c,m in rows],'points':points,'events':events,'counts':counts,'incidents':incident_summary881(db,since)}
  atomic(R/'history86.status',json.dumps(dict(t=now,periods=periods),ensure_ascii=False).encode())
 def history86_tick():
  try:
@@ -922,6 +968,7 @@ def recovery85_tick(now=None):
      d['expected']=after if after and after[0]==instance[0] and after!=instance else None
    else:d['failures']=0;d['event']=confirmed if current==instance else 'skipped'
  recovery85_save(d)
+ incident881(d,now,state,instance,d['event'])
  if d['event']!=previous or d['event'] in ('restarted','restart_failed'):history86_event(now,d['event'])
  if d['event'] in ('restarted','restart_failed','rate_limited','recovery_confirmed','recovery_failed','recovery_unknown') and d['event']!=previous:recovery85_notify(d['event'])
  elif d['event']=='ok' and previous in ('failed','restart_failed','rate_limited','recovery_failed'):recovery85_notify('health restored')
