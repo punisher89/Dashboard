@@ -2,7 +2,7 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.3'
+UPDATER_VERSION='8.4'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status') else 0o600)
@@ -573,6 +573,65 @@ def diag83_rows(indexers,statuses,now):
   state='disabled' if not enabled else 'blocked' if until and until>now else 'failure_recorded' if last and last>0 else 'no_failure_reported'
   rows.append({'id':x['id'],'name':str(x.get('name',''))[:160],'state':state,'until':until if until and until>now else None,'first_failure':first if first and first>0 else None,'last_failure':last if last and last>0 else None,'rss':x.get('enableRss') is True,'automatic':x.get('enableAutomaticSearch') is True,'interactive':x.get('enableInteractiveSearch') is True})
  return rows
+
+def diag84_probe(name,call):
+ start=time.monotonic()
+ try:
+  detail=call()
+  return dict(name=name,state='ok',ms=round((time.monotonic()-start)*1000),detail=detail)
+ except Exception as ex:
+  import socket
+  reason=getattr(ex,'reason',ex)
+  kind='timeout' if isinstance(reason,TimeoutError) else 'dns' if isinstance(reason,socket.gaierror) else type(ex).__name__
+  return dict(name=name,state='error',ms=round((time.monotonic()-start)*1000),detail=kind,http=getattr(ex,'code',None))
+def diag84_http(url,key=None,proxy=None,xml=False):
+ import urllib.request
+ import xml.etree.ElementTree as ET
+ class NoRedirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self,*a,**k):return None
+ op=urllib.request.build_opener(urllib.request.ProxyHandler({'http':proxy,'https':proxy} if proxy else {}),NoRedirect())
+ req=urllib.request.Request(url,headers={'X-Api-Key':key} if key else {})
+ with op.open(req,timeout=5) as r:
+  raw=r.read(1048577)
+  if len(raw)>1048576:raise ValueError()
+ if xml:
+  root=ET.fromstring(raw)
+  if root.tag!='caps':raise ValueError('Unexpected Torznab response')
+ else:
+  data=json.loads(raw)
+  if not isinstance(data,(dict,list)):raise ValueError()
+ return 'HTTP / response OK'
+def diag84_chain(cfg,indexers):
+ from urllib.parse import urlencode
+ rows=[]
+ def add(name,fn):rows.append(diag84_probe(name,fn))
+ def base(k):return config81_validate({k:cfg[k]})[k]
+ add('Sonarr API',lambda:diag84_http(base('SONARR_URL')+'/api/v3/system/status',cfg['SONARR_KEY']))
+ add('Prowlarr API',lambda:diag84_http(base('PROWLARR_URL')+'/api/v1/system/status',cfg['PROWLARR_KEY']))
+ add('Russian Search Proxy',lambda:diag84_http(rotation82_base()+'/health'))
+ if cfg.get('TMDB_PROXY'):
+  add('VLESS / VPS egress',lambda:diag84_http('https://api.ipify.org?format=json',proxy=base('TMDB_PROXY')))
+  add('TMDB via proxy',lambda:diag84_http('https://api.themoviedb.org/3/configuration?'+urlencode({'api_key':cfg['TMDB_TOKEN']}) if len(cfg['TMDB_TOKEN'])==32 else 'https://api.themoviedb.org/3/configuration',proxy=base('TMDB_PROXY')) if len(cfg['TMDB_TOKEN'])==32 else diag84_tmdb(cfg,base('TMDB_PROXY')))
+ else:rows.append(dict(name='VLESS / TMDB',state='skipped',detail='Proxy not configured'))
+ # Probe only configured SRP Torznab endpoints; caps does not contact trackers.
+ try:
+  targets=rotation82_targets(indexers,rotation82_base(),cfg['PROXY_KEY'])
+ except Exception:targets=[]
+ for x in targets[:5]:
+  fields={f.get('name'):f.get('value') for f in x.get('fields',[])}
+  add(str(x.get('name','Indexer'))[:160]+' / Torznab caps',lambda:diag84_http(fields['baseUrl'].rstrip('/')+'/api?'+urlencode({'t':'caps','apikey':cfg['PROXY_KEY']}),xml=True))
+ return rows
+def diag84_tmdb(cfg,proxy):
+ import urllib.request
+ class NoRedirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self,*a,**k):return None
+ op=urllib.request.build_opener(urllib.request.ProxyHandler({'https':proxy}),NoRedirect())
+ req=urllib.request.Request('https://api.themoviedb.org/3/configuration',headers={'Authorization':'Bearer '+cfg['TMDB_TOKEN']})
+ with op.open(req,timeout=5) as r:
+  data=json.loads(r.read(1048576))
+  if not isinstance(data.get('images'),dict):raise ValueError()
+ return 'TMDB configuration OK'
+
 def diag83_tick(now=None,force=False):
  now=time.time() if now is None else now
  d=diag83_config()
@@ -582,6 +641,7 @@ def diag83_tick(now=None,force=False):
  try:
   cfg=config81_read()
   indexers=rotation82_api(cfg,'/api/v3/indexer')
+  result['chain']=diag84_chain(cfg,indexers)
   statuses=rotation82_api(cfg,'/api/v3/indexerstatus')
   if not isinstance(indexers,list) or not isinstance(statuses,list):raise ValueError()
   rows=diag83_rows(indexers,statuses,now)
