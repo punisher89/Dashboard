@@ -37,6 +37,9 @@ jobs:
         run: |
           test -f tests/test_updater.py
           python3 -m unittest discover -s tests -v
+      - name: Real Docker proxy lifecycle
+        if: ${{ hashFiles('tests/srp_lifecycle.py') != '' }}
+        run: sudo python3 -u tests/srp_lifecycle.py
       - name: Validate and package
         run: |
           set -euo pipefail
