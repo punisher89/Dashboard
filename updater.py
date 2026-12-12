@@ -195,13 +195,29 @@ def srp_health(expected):
   except Exception:pass
   time.sleep(2)
  raise RuntimeError('Proxy health check failed')
+def secret87_backup(p,data):
+ # Optional host-managed encryption key; never passed in command arguments.
+ key=S/'backup87.key'
+ if not key.exists():
+  atomic(p,data)
+  return
+ st=key.lstat()
+ if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o077:raise ValueError('Unsafe backup key')
+ # CMS provides authenticated encryption with an AES-GCM content key.
+ cert=S/'backup87.crt'
+ if not cert.is_file() or cert.is_symlink():raise ValueError('Missing backup certificate')
+ encrypted=subprocess.run(['openssl','cms','-encrypt','-binary','-aes-256-gcm','-outform','DER',str(cert)],input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=20).stdout
+ atomic(p.with_name(p.name+'.cms'),encrypted)
+ p.unlink(missing_ok=True)
+
 def srp_snapshot(dest):
  import sqlite3
  dest.mkdir(mode=0o700,parents=True,exist_ok=True)
  for name in ('proxy.py','.env','compose.yaml','Dockerfile'):
   p=SRP_DIR/name
   if p.is_symlink() or not p.is_file():raise ValueError('Invalid proxy file')
-  atomic(dest/name,p.read_bytes())
+  if name=='.env':secret87_backup(dest/name,p.read_bytes())
+  else:atomic(dest/name,p.read_bytes())
  db=SRP_DIR/'data/cache.db'
  if db.is_symlink():raise ValueError('Invalid cache')
  if db.exists():
@@ -506,7 +522,7 @@ def config81(d):
     if any(k in changes and changes[k]!=current.get(k) for k in ('SONARR_URL','SONARR_KEY')):raise ValueError('Rotate separately from Sonarr connection changes')
     targets=rotation82_targets(rotation82_api(current,'/api/v3/indexer'),rotation82_base(),current['PROXY_KEY'])
     atomic(S/'srp-rotation.previous',json.dumps({'sonarr':{k:current[k] for k in ('SONARR_URL','SONARR_KEY')},'rows':targets,'old_key':current['PROXY_KEY']}).encode())
-   atomic(S/'srp-env.previous',old)
+   secret87_backup(S/'srp-env.previous',old)
    atomic(path,config81_merge(old,changes))
    try:
     srp_compose('up','-d','--no-build','--force-recreate')
