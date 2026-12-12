@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='7.1'
+UPDATER_VERSION='7.2'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -283,6 +283,7 @@ def sync(call,base,key,selected=None):
  schema=next((x for x in call('sonarr','/api/v3/indexer/schema') if x.get('implementation')=='Torznab'),None)
  if not schema:raise ValueError('Torznab schema unavailable')
  rows=[]
+ attempted=0
  for src in sources:
   idx=src.get('id')
   if type(idx) is not int or idx<=0 or not src.get('enable') or str(src.get('protocol','')).lower()!='torrent':continue
@@ -295,7 +296,9 @@ def sync(call,base,key,selected=None):
   conflict=any(str(x.get('name','')).casefold()==name.casefold() for x in existing)
   row={'id':idx,'name':name,'categories':sorted(set(categories)),'state':'connected' if present else 'conflict' if conflict else 'ready'}
   rows.append(row)
-  if selected is None or idx not in selected or row['state']!='ready':continue
+  if selected is None or (selected!='all' and idx not in selected) or row['state']!='ready':continue
+  if attempted>=20:continue
+  attempted+=1
   obj=copy.deepcopy(schema);obj.pop('id',None)
   obj.update(name=name,enableRss=False,enableAutomaticSearch=False,enableInteractiveSearch=True,priority=25,tags=[])
   values={'baseUrl':url,'apiPath':'/api','apiKey':key,'categories':row['categories']}
@@ -332,12 +335,51 @@ def sync71(d):
    ids=d.get('ids')
    if not isinstance(ids,list) or not 1<=len(ids)<=20 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
    payload['ids']=ids
+  elif d.get('operation')=='auto':payload['ids']='all'
   elif d.get('operation')!='preview':raise ValueError()
   raw=subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',SYNC71_CODE,json.dumps(payload)],timeout=300,text=True,stderr=subprocess.DEVNULL)
   result.update(json.loads(raw))
  except Exception as ex:result['error']=type(ex).__name__
  result['t']=time.time()
- atomic(R/'sync71.status',json.dumps(result).encode())
+ if d.get('operation')!='auto':atomic(R/'sync71.status',json.dumps(result).encode())
+ return result
+
+
+def sync72_config():
+ try:
+  d=json.loads((S/'sync72.json').read_text())
+  if d.get('interval') not in (900,1800,3600,21600,86400):raise ValueError()
+  return {'enabled':d.get('enabled') is True,'interval':d['interval'],'last':float(d.get('last',0))}
+ except (OSError,ValueError,TypeError):return {'enabled':False,'interval':3600,'last':0}
+def sync72_save(d):
+ atomic(S/'sync72.json',json.dumps(d).encode())
+def sync72_status(d,result=None):
+ try:old=json.loads((R/'sync72.status').read_text())
+ except (OSError,ValueError):old={}
+ state=dict(d,t=time.time(),next=d['last']+d['interval'] if d['enabled'] else None,result=result if result is not None else old.get('result',{}))
+ atomic(R/'sync72.status',json.dumps(state).encode())
+def sync72_control(req):
+ d=sync72_config()
+ op=req.get('operation')
+ if op=='off':d['enabled']=False
+ elif op=='on':
+  if req.get('interval') not in (900,1800,3600,21600,86400):raise ValueError()
+  d.update(enabled=True,interval=req['interval'],last=0)
+ elif op=='now':
+  if not d['enabled']:raise ValueError()
+  d['last']=0
+ else:raise ValueError()
+ sync72_save(d);sync72_status(d)
+def sync72_tick(now=None):
+ now=time.time() if now is None else now
+ d=sync72_config()
+ if not d['enabled'] or (0<=now-d['last']<d['interval']):return
+ # Persist attempt before network I/O; no rapid retries after failure.
+ d['last']=now;sync72_save(d)
+ result=sync71({'operation':'auto'})
+ rows=result.get('rows',[])
+ summary={'t':result['t'],'found':len(rows),'created':sum(r['state']=='created' for r in rows),'connected':sum(r['state']=='connected' for r in rows),'conflicts':sum(r['state']=='conflict' for r in rows),'pending':sum(r['state']=='ready' for r in rows),'failed':sum(r['state'] not in ('created','connected','conflict','ready') for r in rows),'error':result.get('error'),'rows':rows}
+ sync72_status(d,summary)
 
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
@@ -348,11 +390,12 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
    elif d['action']=='srp_admin':srp63(d)
    elif d['action']=='srp_sync':sync71(d)
+   elif d['action']=='srp_sync_auto':sync72_control(d)
    elif d['action']=='srp_update':
     if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
     srp_update64(d['operation'])
@@ -377,7 +420,7 @@ def main():
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
-  try:srp60();srp_auto64()
+  try:srp60();srp_auto64();sync72_tick()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
   if not q.exists():
