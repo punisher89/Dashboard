@@ -205,14 +205,16 @@ def srp_snapshot(dest):
   with sqlite3.connect(str(db)) as src,sqlite3.connect(str(dest/'cache.db')) as dst:src.backup(dst)
   os.chmod(dest/'cache.db',0o600)
  image=subprocess.check_output(['docker','inspect','--format','{{.Image}}',SRP_CONTAINER],timeout=10,text=True).strip()
- subprocess.run(['docker','tag',image,'srp-dashboard-backup:previous'],check=True,timeout=15)
+ tag='srp-dashboard-backup:'+image.removeprefix('sha256:')[:24]
+ subprocess.run(['docker','tag',image,tag],check=True,timeout=15)
+ atomic(dest/'image-tag',tag.encode())
  image_name=subprocess.check_output(['docker','inspect','--format','{{.Config.Image}}',SRP_CONTAINER],timeout=10,text=True).strip()
  atomic(dest/'image-name',image_name.encode())
 def srp_restore(dest):
  # Only code/image is rolled back; live settings and database are retained.
  b=(dest/'proxy.py').read_bytes()
  atomic(SRP_DIR/'proxy.py',b)
- subprocess.run(['docker','tag','srp-dashboard-backup:previous',(dest/'image-name').read_text()],check=True,timeout=15)
+ subprocess.run(['docker','tag',(dest/'image-tag').read_text(),(dest/'image-name').read_text()],check=True,timeout=15)
  srp_compose('up','-d','--no-build','--force-recreate')
  srp_health(srp_version(b))
 def srp_update64(action):
@@ -230,8 +232,11 @@ def srp_update64(action):
    state['latest']=latest;state['available']=bool(latest and version(latest)>version(current))
    state['message']='Checked' if latest else 'No proxy asset in latest release'
    if data is not None:
+    candidate=base/'candidate'
+    if candidate.exists():shutil.rmtree(candidate)
+    srp_snapshot(candidate)
     if backup.exists():shutil.rmtree(backup)
-    srp_snapshot(backup)
+    os.replace(candidate,backup)
     try:
      atomic(SRP_DIR/'proxy.py',data)
      srp_compose('up','-d','--build','--force-recreate')
@@ -242,7 +247,7 @@ def srp_update64(action):
   state['current']=srp_version((SRP_DIR/'proxy.py').read_bytes())
  except Exception as ex:
   marker.unlink(missing_ok=True);state['message']='Error: '+type(ex).__name__
- state.update(t=time.time(),auto=marker.exists(),rollback=(backup/'image-name').is_file())
+ state.update(t=time.time(),auto=marker.exists(),rollback=(backup/'image-name').is_file() and (backup/'image-tag').is_file())
  atomic(R/'srp64.status',json.dumps(state).encode())
  atomic(base/'last-check',str(time.time()).encode())
 def srp_auto64():
