@@ -28,7 +28,7 @@ try:
      if r.request.method=='POST':
       d=r.request.post_data_json;requests.append(d)
       if d.get('operation') in ('settings','save_settings'):
-       state['admin']={'t':time.time()+1,'operation':d['operation'],'data':{'settings':{'translation':d.get('translation',True),'cache_hours':d.get('cache_hours',168),'result_limit':d.get('result_limit',500)}}}
+       state['admin']={'t':time.time()+1,'operation':d['operation'],'data':{'settings':{'translation':d.get('translation',True),'cache_hours':d.get('cache_hours',168),'result_limit':d.get('result_limit',500),'strategy':d.get('strategy','fallback'),'max_variants':d.get('max_variants',2),'budget_seconds':d.get('budget_seconds',30)}}}
      r.fulfill(json=state)
     else:r.fulfill(json={})
    page.route('**/api/**',route)
@@ -68,10 +68,15 @@ try:
    expect(page.locator('#srp80Load')).to_be_visible()
    page.locator('#srp80Load').click()
    expect(page.locator('#srp80Save')).to_be_enabled(timeout=10000)
+   expect(page.locator('#srp20Fields')).to_be_visible()
+   page.locator('#srp20Strategy').select_option('combined')
+   page.locator('#srp20Variants').fill('4')
+   page.locator('#srp20Budget').fill('45')
    page.locator('#srp80Cache').fill('24')
    page.locator('#srp80Save').click()
    expect(page.locator('#srp80State')).to_have_text('Сохранено',timeout=10000)
    assert requests[-1]['cache_hours']==24
+   assert requests[-1]['strategy']=='combined' and requests[-1]['max_variants']==4 and requests[-1]['budget_seconds']==45
    page.locator('#nav').get_by_text('Индексаторы Sonarr',exact=True).click()
    expect(page.locator('#history86Events')).to_contain_text('восстановлено 1 · сбой 1')
    expect(page.locator('#history86Events')).to_contain_text('Работа подтверждена')
