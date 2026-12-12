@@ -503,7 +503,7 @@ class Handler60(Handler51):
    return self.reply(ci65_status())
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
-  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status')))
+  return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status'),sync=update_status54('sync71.status')))
  def do_POST(self):
   if urlsplit(self.path).path!='/api/srp60':return super().do_POST()
   if not self.gate():return
@@ -513,7 +513,7 @@ class Handler60(Handler51):
    n=int(self.headers.get('Content-Length',0))
    if not 0<n<=4096:raise ValueError()
    d=json.loads(self.rfile.read(n))
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update') or d.get('confirm') is not True:raise ValueError()
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync') or d.get('confirm') is not True:raise ValueError()
    req={'action':d['action'],'t':time.time()}
    if d['action']=='title_check':
     title=d.get('title')
@@ -526,6 +526,13 @@ class Handler60(Handler51):
      if k in d:
       if not isinstance(d[k],str) or len(d[k])>200:raise ValueError()
       req[k]=d[k]
+   if d['action']=='srp_sync':
+    if d.get('operation') not in ('preview','apply'):raise ValueError()
+    req['operation']=d['operation']
+    if req['operation']=='apply':
+     ids=d.get('ids')
+     if not isinstance(ids,list) or not 1<=len(ids)<=20 or any(type(i) is not int or i<=0 for i in ids):raise ValueError()
+     req['ids']=ids
    if d['action']=='srp_update':
     if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
     req['operation']=d['operation']
