@@ -459,8 +459,27 @@ class Handler51(HandlerPlus):
    atomic50('update51.request',{'action':d['action'],'t':time.time()});return self.reply({'message':'Запрос поставлен в очередь'})
   except Exception:return self.reply({'error':'Invalid request'},400)
 
+class Handler60(Handler51):
+ def do_GET(self):
+  if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
+  if not self.gate():return
+  return self.reply(read_agent('srp60.status'))
+ def do_POST(self):
+  if urlsplit(self.path).path!='/api/srp60':return super().do_POST()
+  if not self.gate():return
+  if self.headers.get('Origin') and urlsplit(self.headers['Origin']).netloc!=self.headers.get('Host'):return self.reply({'error':'Origin'},403)
+  if self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.reply({'error':'Origin'},403)
+  try:
+   n=int(self.headers.get('Content-Length',0))
+   if not 0<n<=1024:raise ValueError()
+   d=json.loads(self.rfile.read(n))
+   if d.get('action') not in ('start','stop','restart') or d.get('confirm') is not True:raise ValueError()
+   atomic50('srp60.request',{'action':d['action'],'t':time.time()})
+   return self.reply({'message':'Queued'})
+  except Exception:return self.reply({'error':'Invalid request'},400)
+
 if __name__=='__main__':
     with db() as c: c.execute('create table if not exists samples(t integer,ok integer,socks integer,http integer,ip text)')
     with db() as c: c.execute('create table if not exists traffic42(t real,rx integer,tx integer,dt real)')
     threading.Thread(target=monitor42,daemon=True).start()
-    threading.Thread(target=worker,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',9001),Handler51).serve_forever()
+    threading.Thread(target=worker,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',9001),Handler60).serve_forever()
