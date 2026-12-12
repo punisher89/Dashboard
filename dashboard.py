@@ -433,11 +433,19 @@ def update_status54(name):
   d=json.loads((ROOT/name).read_text()); return d if isinstance(d,dict) else {}
  except Exception:return {}
 
+def update_history57():
+ try:
+  p=ROOT/'update-history.json'
+  if p.stat().st_size>262144:return []
+  rows=json.loads(p.read_text())
+  return [r for r in rows[-200:] if isinstance(r,dict)] if isinstance(rows,list) else []
+ except (OSError,ValueError,TypeError):return []
+
 class Handler51(HandlerPlus):
  def do_GET(self):
   if urlsplit(self.path).path!='/api/update51':return super().do_GET()
   if not self.gate():return
-  return self.reply(dict(update_status54('update51.status'),github=update_status54('github52.status')))
+  return self.reply(dict(update_status54('update51.status'),github=update_status54('github52.status'),history=update_history57()))
  def do_POST(self):
   if urlsplit(self.path).path!='/api/update51':return super().do_POST()
   if not self.gate():return
