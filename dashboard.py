@@ -498,9 +498,6 @@ def ci65_status():
 
 class Handler60(Handler51):
  def do_GET(self):
-  if urlsplit(self.path).path=='/api/ci65':
-   if not self.gate():return
-   return self.reply(ci65_status())
   if urlsplit(self.path).path!='/api/srp60':return super().do_GET()
   if not self.gate():return
   return self.reply(dict(read_agent('srp60.status'),tmdb=update_status54('tmdb61.status'),title_test=update_status54('title62.status'),admin=update_status54('srp63.status'),proxy_update=update_status54('srp64.status'),sync=update_status54('sync71.status'),sync_auto=update_status54('sync72.status')))
@@ -520,8 +517,11 @@ class Handler60(Handler51):
     if not isinstance(title,str) or not 0<len(title.strip())<=200 or any(ord(c)<32 or ord(c)==127 for c in title):raise ValueError()
     req['title']=title.strip()
    if d['action']=='srp_admin':
-    if d.get('operation') not in ('overview','compare','delete','refresh','override','remove_override','logs'):raise ValueError()
+    if d.get('operation') not in ('overview','compare','delete','refresh','override','remove_override','logs','settings','save_settings'):raise ValueError()
     req['operation']=d['operation']
+    if req['operation']=='save_settings':
+     if type(d.get('translation')) is not bool or type(d.get('cache_hours')) is not int or not 1<=d['cache_hours']<=720 or type(d.get('result_limit')) is not int or not 10<=d['result_limit']<=500:raise ValueError()
+     req.update(translation=d['translation'],cache_hours=d['cache_hours'],result_limit=d['result_limit'])
     for k in ('id','title','season'):
      if k in d:
       if not isinstance(d[k],str) or len(d[k])>200:raise ValueError()
