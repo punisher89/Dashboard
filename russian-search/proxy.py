@@ -48,6 +48,9 @@ def store_aliases(c,key,data):
 def variants(q,title):
  if not title:return []
  key=movie_id(q) if is_movie(q) else q.get('tvdbid','')
+ if not key and not is_movie(q) and SK:
+  matches=[r for r in series_rows() if norm(r.get('title',''))==norm(q.get('q',''))]
+  if len(matches)==1:key=str(matches[0].get('tvdbId',''))
  if key and is_movie(q):key='movie:'+key
  with closing(database()) as c,c:
   c.execute('CREATE TABLE IF NOT EXISTS aliases(id TEXT PRIMARY KEY,value TEXT)')
@@ -276,13 +279,13 @@ class Handler(BaseHTTPRequestHandler):
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=variant
       if is_movie(q) and not q.get('year'):
        year=re.search(r'(?:^|[ .(])((?:19|20)[0-9]{2})\)?$',q.get('q',''))
-       if year:translated['q']=title+' '+year[1]
+       if year:translated['q']=variant+' '+year[1]
       log.info('Russian query indexer=%s',idx)
       russian=upstream(idx,translated); rn+=count(russian)
       original=merge(original,russian,min(cfg['result_limit'],max(1,int(q.get('limit','100')))))
       bump(translations=1,russian_results=count(russian))
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
-      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))):break
+      if count(original)>=min(cfg['result_limit'],max(1,int(q.get('limit','100')))) or rn>0:break
     except Exception as e:
      if original is None:raise
      error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
