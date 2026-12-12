@@ -65,6 +65,20 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.status()['message'],'Rollback successful')
         self.assertEqual(self.restart.call_count,2)
 
+    def test_media_state_survives_install_and_rollback(self):
+        files={'media90.json':b'[]','media90-control.json':b'{"containers":["sonarr"]}',
+               'media90-recovery-state.json':b'{"attempts":[]}'}
+        for name,data in files.items():updater.atomic(self.s/name,data)
+        updater.media90_ack('a'*32)
+        db=(self.s/'media90.sqlite').read_bytes()
+        self.stage()
+        self.request('install')
+        self.request('rollback')
+        for name,data in files.items():
+            self.assertEqual((self.s/name).read_bytes(),data)
+            self.assertEqual((self.s/name).stat().st_mode & 0o777,0o600)
+        self.assertEqual((self.s/'media90.sqlite').read_bytes(),db)
+
     def test_failed_health_restores_previous(self):
         self.stage()
         (self.s/'auto-install').touch()

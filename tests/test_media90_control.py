@@ -103,6 +103,18 @@ class MediaControlTests(unittest.TestCase):
             self.assertEqual(item['state'],'cooldown')
             restart.assert_called_once()
 
+    def test_pwa_assets(self):
+        for path,kind in [('/manifest.webmanifest','application/manifest+json'),
+                          ('/sw.js','application/javascript'),('/icon.svg','image/svg+xml')]:
+            client=HTTPConnection('127.0.0.1',self.server.server_port,timeout=3)
+            try:
+                client.request('GET',path,headers={'Authorization':'Basic '+base64.b64encode(b'admin:fixture').decode()})
+                response=client.getresponse()
+                self.assertEqual(response.status,200)
+                self.assertEqual(response.getheader('Content-Type'),kind)
+                self.assertTrue(response.read())
+            finally:client.close()
+
     def test_dependency_attribution(self):
         rows=[self.row,dict(self.row,id='prowlarr',type='prowlarr')]
         probes=[{'id':i,'state':'error','error':'connection'} for i in ('sonarr','prowlarr')]

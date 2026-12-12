@@ -369,7 +369,14 @@ class Handler42(Handler):
   if self.path=='/api/traffic':return self.reply(traffic())
   if self.path=='/api/xray':return self.reply(read_agent('agent-logs.json'))
   if self.path=='/manifest.webmanifest':
-   return self.reply({'name':'VLESS Dashboard','short_name':'Dashboard','id':'/','scope':'/','start_url':'/','display':'standalone','icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml','purpose':'any'}]})
+   manifest={'name':'VLESS Dashboard','short_name':'Dashboard','id':'/','scope':'/','start_url':'/','display':'standalone',
+             'icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml','purpose':'any'}]}
+   data=json.dumps(manifest).encode()
+   self.send_response(200)
+   self.send_header('Content-Type','application/manifest+json')
+   self.send_header('Content-Length',str(len(data)))
+   self.send_header('Cache-Control','no-store')
+   self.end_headers();self.wfile.write(data);return
   if self.path in ('/icon.svg','/sw.js'):
    p=ROOT/self.path[1:]
    if p.is_file():data=p.read_bytes()
@@ -592,7 +599,15 @@ class Handler60(Handler51):
    return self.reply({'error':'Observer: only /api/history86 is available'},403)
   if urlsplit(self.path).path=='/api/media90':
    if not self.gate():return
-   return self.reply(update_status54('media90.status'))
+   try:
+    with (ROOT/'media90.status').open('rb') as stream:
+     raw=stream.read(4194305)
+    if len(raw)>4194304:raise ValueError()
+    snapshot=json.loads(raw)
+    if not isinstance(snapshot,dict):raise ValueError()
+    return self.reply(snapshot)
+   except FileNotFoundError:return self.reply({})
+   except (OSError,ValueError):return self.reply({'error':'Media status unavailable'},503)
   if urlsplit(self.path).path=='/api/audit87':
    if not self.gate():return
    with db() as c:

@@ -1089,7 +1089,7 @@ def media90_validate(raw):
   if not isinstance(name,str) or not 1<=len(name)<=80 or any(ord(c)<32 for c in name):raise ValueError('Invalid name')
   if not isinstance(url,str) or len(url)>256 or any(ord(c)<33 or ord(c)>126 for c in url):raise ValueError('Invalid URL')
   p=urlsplit(url)
-  if p.scheme not in ('http','https') or p.username or p.password or p.query or p.fragment or p.path not in ('','/') or not p.port:raise ValueError('Invalid endpoint')
+  if p.scheme not in ('http','https') or p.username is not None or p.password is not None or p.query or p.fragment or p.path not in ('','/') or not p.port:raise ValueError('Invalid endpoint')
   ip=ipaddress.ip_address(p.hostname)
   if ip.version!=4 or not any(ip in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):raise ValueError('Endpoint must be private IPv4')
   if not isinstance(token,str) or len(token)>2048 or any(ord(c)<33 or ord(c)>126 for c in token):raise ValueError('Invalid token')
@@ -1337,11 +1337,21 @@ def media90_recovery(rows,result,policy):
   probe=services[ident]
   # Auth, protocol, and upstream dependency failures are ineligible.
   isolated=graph[ident]['state']=='error' and probe.get('error') in ('connection','timeout') and result['host'].get('docker_error') is None
+  identity=None
+  if isolated or item.get('pending'):
+   try:identity=media90_container(container)
+   except Exception:pass
+  if isolated:
+   if not identity or identity[1]!='running':
+    isolated=False
+   else:
+    generation=list(identity[:3])
+    if item.get('generation')!=generation:item['failures']=0
+    item['generation']=generation
   if item.get('pending'):
    state='recovery_unknown'
    try:
-    after=media90_container(container)
-    if 0<=now-attempts[-1]<=300 and list(after[:3])==item.get('expected'):
+    if identity and attempts and 0<=now-attempts[-1]<=300 and list(identity[:3])==item.get('expected'):
      state='recovery_confirmed' if probe['state']=='ok' else 'recovery_failed'
    except Exception:pass
    item.update(pending=False,state=state,failures=0)
@@ -1355,7 +1365,7 @@ def media90_recovery(rows,result,policy):
     elif attempts and now-attempts[-1]<settings.get('cooldown',900):item['state']='cooldown'
     elif not attempted:
      try:
-      before=media90_container(container)
+      before=identity
       if before[1]!='running' or not media90_binding(before,row) or (R/'media90.request').exists():
        item['state']='skipped'
       else:
@@ -1395,6 +1405,7 @@ def media90_dependencies(rows,services,host,policy):
   ('@srp','Russian Search Proxy','Проверьте SRP и его зависимости')]:
   base[ident]={'name':name,'state':checks.get(ident,'unknown'),'hint':hint}
  nodes={ident:dict(id=ident,requires=[],**node) for ident,node in base.items()}
+ nodes['@srp']['requires']=['@docker']
  states={x['id']:x for x in services}
  for row in rows:
   ident=row['id']
@@ -1476,7 +1487,9 @@ def media90_db():
  os.close(fd)
  db=sqlite3.connect(p,timeout=3)
  db.execute('CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY,t REAL,service TEXT,category TEXT,state TEXT,seen INTEGER DEFAULT 0)')
- db.execute('CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY,service TEXT,started REAL,ended REAL)')
+ db.execute('CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY,service TEXT,started REAL,ended REAL,outcome TEXT)')
+ if not any(row[1]=='outcome' for row in db.execute('PRAGMA table_info(incidents)')):
+  db.execute('ALTER TABLE incidents ADD COLUMN outcome TEXT')
  db.execute('CREATE UNIQUE INDEX IF NOT EXISTS incident_open ON incidents(service) WHERE ended IS NULL')
  return db
 
@@ -1532,10 +1545,10 @@ def media90_incidents(result,old):
    ident,state=node['id'],node['state']
    open_incident=db.execute('SELECT id FROM incidents WHERE service=? AND ended IS NULL',(ident,)).fetchone()
    if state=='error' and not open_incident:
-    db.execute('INSERT INTO incidents VALUES (?,?,?,NULL)',(uuid.uuid4().hex,ident,now))
+    db.execute('INSERT INTO incidents(id,service,started) VALUES (?,?,?)',(uuid.uuid4().hex,ident,now))
     log(ident,'integration','unavailable')
    if open_incident and state=='ok':
-    db.execute('UPDATE incidents SET ended=? WHERE id=?',(now,open_incident[0]))
+    db.execute("UPDATE incidents SET ended=?,outcome='recovered' WHERE id=?",(now,open_incident[0]))
     log(ident,'integration','available')
   for ident,state in result.get('recovery_events',[]):log(ident,'recovery',state)
   previous={x['Names']:x['State'] for x in old.get('host',{}).get('containers',[])}
@@ -1544,18 +1557,18 @@ def media90_incidents(result,old):
    if name in previous and previous[name]!=state:log(name,'docker',state)
   present={node['id'] for node in result['dependencies'] if node['state']!='disabled'}
   for ident,service in db.execute('SELECT id,service FROM incidents WHERE ended IS NULL').fetchall():
-   if service not in present:db.execute('DELETE FROM incidents WHERE id=?',(ident,))
+   if service not in present:db.execute("UPDATE incidents SET ended=?,outcome='removed' WHERE id=?",(now,ident))
   cutoff=now-30*86400
   db.execute('DELETE FROM notifications WHERE t<?',(cutoff,))
   db.execute('DELETE FROM incidents WHERE ended<?',(cutoff,))
   rows=db.execute('SELECT id,t,service,category,state,seen FROM notifications ORDER BY t DESC,rowid DESC LIMIT 200').fetchall()
-  incidents=db.execute('SELECT id,service,started,ended FROM incidents ORDER BY started DESC LIMIT 200').fetchall()
+  incidents=db.execute('SELECT id,service,started,ended,outcome FROM incidents ORDER BY started DESC LIMIT 200').fetchall()
   metrics=db.execute("""WITH history AS (
    SELECT service,started,ended,LAG(ended) OVER(PARTITION BY service ORDER BY started) AS prior_end
-   FROM incidents WHERE ended IS NOT NULL)
+   FROM incidents WHERE ended IS NOT NULL AND COALESCE(outcome,'recovered')='recovered')
    SELECT service,AVG(ended-started),AVG(started-prior_end) FROM history GROUP BY service""").fetchall()
  result['notifications']=[dict(zip(('id','t','service','category','state','seen'),x)) for x in rows]
- result['incidents']=[dict(zip(('id','service','started','ended'),x)) for x in incidents]
+ result['incidents']=[dict(zip(('id','service','started','ended','outcome'),x)) for x in incidents]
  result['reliability']=[dict(zip(('id','mttr','mtbf'),x)) for x in metrics]
  # Limit synchronous deliveries per poll. All events remain in SQLite.
  important=sorted(events,key=lambda e:e['category']!='recovery')

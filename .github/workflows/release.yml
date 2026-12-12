@@ -37,6 +37,7 @@ jobs:
         run: |
           test -f tests/test_updater.py
           python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s russian-search -v
       - name: Real Docker proxy lifecycle
         if: ${{ hashFiles('tests/srp_lifecycle.py') != '' }}
         run: sudo python3 -u tests/srp_lifecycle.py
@@ -84,13 +85,13 @@ jobs:
             [[ "$remote_commit" == "$commit" ]]
           fi
           tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          asset=$(gh release view "$tag" --json assets --jq '.assets[].name' | grep -E '^sonarr-russian-proxy-[0-9]+\.[0-9]+(\.[0-9]+)?\.zip$' | sort -V | tail -1 || true)
-          proxy_assets=()
-          if [[ -n "$asset" ]]; then
-            gh release download "$tag" --pattern "$asset" --pattern "$asset.sha256"
-            sha256sum -c "$asset.sha256"
-            proxy_assets=("$asset" "$asset.sha256")
-          fi
+          proxy_version=$(cat russian-search/VERSION)
+          [[ "$proxy_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          asset="sonarr-russian-proxy-$proxy_version.zip"
+          gh release download "$tag" --pattern "$asset" --pattern "$asset.sha256"
+          sha256sum -c "$asset.sha256"
+          unzip -t "$asset"
+          proxy_assets=("$asset" "$asset.sha256")
           signature_assets=()
           if [[ -f "$name.sig" ]]; then signature_assets=("$name.sig"); fi
-          gh release create "$RELEASE_TAG" "$name" "$name.sha256" "${signature_assets[@]}" "${proxy_assets[@]}" --target "$commit" --title "Dashboard ${RELEASE_TAG#v}" --generate-notes
+          gh release create "$RELEASE_TAG" "$name" "$name.sha256" "${signature_assets[@]}" "${proxy_assets[@]}" --target "$commit" --title "Dashboard ${RELEASE_TAG#v}" --notes-file CHANGELOG.md --generate-notes
