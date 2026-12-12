@@ -2,12 +2,15 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.6'
+UPDATER_VERSION='8.7'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
  fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status','diag83.status','recovery85.status','history86.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
+ fd=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY)
+ try:os.fsync(fd)
+ finally:os.close(fd)
 def installed_updater_version():
  try:
   import re
@@ -799,10 +802,29 @@ def srp60():
  result['t']=time.time()
  atomic(R/'srp60.status',json.dumps(result).encode())
 
+def recover87():
+ marker=S/'transaction87.json'
+ if not marker.exists():return True
+ (S/'auto-install').unlink(missing_ok=True)
+ try:
+  d=json.loads(marker.read_text())
+  p=S/'transaction.zip'
+  if hashlib.sha256(p.read_bytes()).hexdigest()!=d['sha256']:raise ValueError('Snapshot mismatch')
+  deploy(contents(p))
+  atomic(S/'version',d['before'].encode())
+  marker.unlink()
+  status('Interrupted update restored')
+  history('recovery',d['before'],d['target'],'restored')
+  return True
+ except Exception:
+  status('Interrupted update: manual recovery required')
+  return False
+
 def main():
  S.mkdir(mode=0o700,parents=True,exist_ok=True)
  with (S/'lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
+  if not recover87():return
   if len(sys.argv)>1 and sys.argv[1]=='stage':
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
@@ -843,22 +865,25 @@ def main():
    files=contents(source); snapshot(S/'transaction.zip')
   except Exception:
    history(action,before,target,'validation_failed');raise
+  atomic(S/'transaction87.json',json.dumps({'before':before,'target':target,'sha256':hashlib.sha256((S/'transaction.zip').read_bytes()).hexdigest()}).encode())
   status('Installing; dashboard will restart')
   try:deploy(files)
   except Exception:
    (S/'auto-install').unlink(missing_ok=True)
    if action=='install':
     (S/'stage.zip').unlink(missing_ok=True);(S/'stage-version').unlink(missing_ok=True)
-   try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored');history(action,before,target,'restored')
+   try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored');history(action,before,target,'restored');(S/'transaction87.json').unlink(missing_ok=True)
    except Exception:status('Rollback health check failed; manual recovery required');history(action,before,target,'recovery_failed')
    return
-  os.replace(S/'transaction.zip',S/'previous.zip')
+  atomic(S/'previous.zip',(S/'transaction.zip').read_bytes())
   if action=='install':
    source.unlink()
    if (S/'stage-version').exists():
     atomic(S/'previous-version',((S/'version').read_text() if (S/'version').exists() else '5.2').encode());os.replace(S/'stage-version',S/'version')
   elif (S/'previous-version').exists():
    v=(S/'version').read_bytes() if (S/'version').exists() else b'5.2';atomic(S/'version',(S/'previous-version').read_bytes());atomic(S/'previous-version',v)
+  (S/'transaction87.json').unlink(missing_ok=True)
+  (S/'transaction.zip').unlink(missing_ok=True)
   history(action,before,target,'success')
   status('Update successful' if action=='install' else 'Rollback successful')
 if __name__=='__main__':main()
