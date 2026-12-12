@@ -136,6 +136,17 @@ class UpdateTests(unittest.TestCase):
         self.assert_files(self.old)
         self.restart.assert_not_called()
 
+    def test_interrupted_transaction(self):
+        updater.snapshot(self.s/'transaction.zip')
+        digest=hashlib.sha256((self.s/'transaction.zip').read_bytes()).hexdigest()
+        (self.s/'transaction87.json').write_text(json.dumps({'before':'5.4','target':'8.7','sha256':digest}))
+        (self.s/'auto-install').touch()
+        for n,b in self.new.items(): (self.r/n).write_bytes(b)
+        self.assertTrue(updater.recover87())
+        self.assert_files(self.old)
+        self.assertFalse((self.s/'transaction87.json').exists())
+        self.assertFalse((self.s/'auto-install').exists())
+
     def test_auto_switch(self):
         self.request('auto_on')
         self.assertTrue(self.status()['auto'])
