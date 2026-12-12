@@ -3,6 +3,8 @@ from unittest.mock import patch
 import updater
 
 class RecoveryTests(unittest.TestCase):
+ def setUp(self):
+  p=patch.object(updater,'incident881');p.start();self.addCleanup(p.stop)
  def run_case(self,states,enabled=True,attempts=None,failures=2):
   d=dict(instance=["a"*64,"start"],enabled=enabled,last=0,failures=failures,attempts=attempts or [],event='failed')
   with patch.object(updater,'running88',return_value=d['instance']),patch.object(updater,'recovery85_config',return_value=d),patch.object(updater,'recovery85_probe',side_effect=states),patch.object(updater,'recovery85_save'),patch.object(updater,'recovery85_notify'),patch.object(updater.subprocess,'check_output') as restart:
