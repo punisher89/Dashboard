@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='5.9'
+UPDATER_VERSION='6.0'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -94,6 +94,29 @@ def github(force=False,download=False):
   result['message']='GitHub check complete'
  except Exception as ex:result={'checked':time.time(),'message':'GitHub: '+type(ex).__name__}
  atomic(last,json.dumps(result).encode());atomic(R/'github52.status',json.dumps(result).encode());status(result['message']);return result.get('message')=='GitHub check complete' and data is not None
+def srp60():
+ # Fixed container and command allowlist; never pass user arguments to a shell.
+ c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
+ try:
+  if q.exists() or q.is_symlink():
+   try:
+    if q.is_symlink() or q.stat().st_size>1024:raise ValueError('Invalid request')
+    d=json.loads(q.read_text())
+   finally:q.unlink(missing_ok=True)
+   if d.get('action') not in ('start','stop','restart') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   subprocess.check_output(['docker',d['action'],c],timeout=35,stderr=subprocess.DEVNULL)
+   result['action']=d['action']
+  result['state']=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',c],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
+  if result['state']=='running':
+   code="import os,urllib.request,urllib.parse; print(urllib.request.urlopen('http://127.0.0.1:8090/stats?'+urllib.parse.urlencode({'apikey':os.environ['PROXY_KEY']}),timeout=5).read(16384).decode())"
+   raw=json.loads(subprocess.check_output(['docker','exec',c,'python','-c',code],timeout=10,text=True,stderr=subprocess.DEVNULL))
+   result['stats']={k:raw[k] for k in ('searches','cache_hits','cache_misses','translations','errors','original_results','russian_results','returned_results') if type(raw.get(k)) is int}
+   result['stats']['version']=str(raw.get('version',''))[:20]
+   result['stats']['tmdb_proxy']=raw.get('tmdb_proxy') is True
+ except Exception as ex:result['error']=type(ex).__name__
+ result['t']=time.time()
+ atomic(R/'srp60.status',json.dumps(result).encode())
+
 def main():
  S.mkdir(mode=0o700,parents=True,exist_ok=True)
  with (S/'lock').open('a') as lock:
@@ -102,6 +125,8 @@ def main():
    p=pathlib.Path(sys.argv[2]); data=p.read_bytes()
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
+  try:srp60()
+  except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
   if not q.exists():
    github()
