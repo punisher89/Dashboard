@@ -1233,6 +1233,35 @@ def media90_events(old,result):
    events.append({'t':result['t'],'id':x['id'],'state':after,'previous':before})
  return events[-200:]
 
+
+def media90_recovery(rows,result,old):
+ # Root-only opt-in policy. Never accept container names from the web.
+ p=S/'media90-recovery.json'
+ if not p.exists():return []
+ st=p.lstat()
+ if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077 or st.st_size>8192:raise ValueError('Unsafe recovery policy')
+ policy=json.loads(p.read_text())
+ if not isinstance(policy,dict):raise ValueError('Invalid recovery policy')
+ allowed={'sonarr':'sonarr','radarr':'radarr','prowlarr':'prowlarr','qbittorrent':'qbittorrent','jellyfin':'jellyfin','plex':'plex'}
+ previous={x['id']:x for x in old.get('recovery',[])}
+ states={x['id']:x['state'] for x in result['services']}
+ now=result['t'];out=[]
+ for row in rows:
+  ident=row['id'];container=allowed[row['type']]
+  if not row['enabled'] or policy.get(ident) is not True:continue
+  # Only the explicitly configured local endpoint and canonical container.
+  if row['url'].split('://',1)[1].split(':',1)[0]!=policy.get('local_ip'):continue
+  prior=previous.get(ident,{})
+  attempts=[t for t in prior.get('attempts',[]) if 0<=now-t<86400]
+  failures=prior.get('failures',0)+1 if states.get(ident)=='error' else 0
+  item={'id':ident,'failures':failures,'attempts':attempts,'state':'watching'}
+  if failures>=3 and len(attempts)<3 and (not attempts or now-attempts[-1]>=900):
+   # Do not restart stopped containers or cascade across services.
+   if any(x.get('state')=='attempted' for x in out):out.append(item);continue
+   item['state']='eligible'
+  out.append(item)
+ return out
+
 def media90_poll(rows,now):
  from concurrent.futures import ThreadPoolExecutor
  # One bounded batch per minute, no background workers between timer runs.
@@ -1243,6 +1272,8 @@ def media90_poll(rows,now):
  with ThreadPoolExecutor(max_workers=4) as pool:
   result={'t':now,'services':list(pool.map(media90_probe,rows))}
  result['events']=media90_events(old,result)
+ try:result['recovery']=media90_recovery(rows,result,old)
+ except Exception:result['recovery_error']='Invalid recovery policy'
  result['host']=media90_host()
  result['dependencies']=media90_dependencies(rows,result['services'])
  try:result['analytics']=media90_history(result)
