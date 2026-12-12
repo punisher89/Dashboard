@@ -181,6 +181,11 @@ def resolve(q,cfg=None):
   c.execute('INSERT OR REPLACE INTO titles VALUES (?,?,?)',(vid,title,time.time()))
   return title or None
 
+def upstream_budget(idx,q,end):
+ budget.end=end
+ try:return upstream(idx,q)
+ finally:del budget.end
+
 def upstream(idx,q):
  return fetch(P+'/'+idx+'/api?'+urllib.parse.urlencode(dict(q,apikey=PK)))
 def item_keys(item):
@@ -194,9 +199,17 @@ def item_keys(item):
  if not keys and item.findtext('title'):keys.add('title:'+item.findtext('title'))
  return keys
 
+def incomplete_page(ch):
+ for e in ch.findall('{http://www.newznab.com/DTD/2010/feeds/attributes/}response')+ch.findall('{'+NS+'}response'):
+  try:
+   if int(e.get('total','0'))>len(ch.findall('item')) or int(e.get('offset','0'))>0:return True
+  except ValueError:return True
+ return False
+
 def merge(a,b,limit):
  x=parse_xml(a); y=parse_xml(b); ch=x.find('channel'); other=y.find('channel')
  if ch is None or other is None: return a
+ if incomplete_page(ch) or incomplete_page(other):return a
  # Preserve channel metadata and original-first ordering in one pass.
  seen=set()
  selected=[]
@@ -226,6 +239,8 @@ def record(idx,q,ru,n,rn,start,error):
    c.execute('INSERT INTO searches VALUES(?,?,?,?,?,?,?,?)',(time.time(),idx,q[:200],ru[:200],n,rn,round((time.monotonic()-start)*1000),error))
    c.execute('DELETE FROM searches WHERE rowid NOT IN (SELECT rowid FROM searches ORDER BY rowid DESC LIMIT 1000)')
    c.execute('DELETE FROM titles WHERE ts<?',(time.time()-720*3600,))
+   c.execute('DELETE FROM titles WHERE id IN (SELECT id FROM titles ORDER BY ts DESC LIMIT -1 OFFSET 10000)')
+   for table in ('aliases','media_year'):c.execute('DELETE FROM '+table+' WHERE id NOT IN (SELECT id FROM titles)')
  except sqlite3.Error:log.warning('History write failed')
 
 def indexer_settings(idx):
@@ -307,7 +322,8 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   u=urllib.parse.urlsplit(self.path)
   if u.path=='/health': return self.reply(200,b'ok')
-  q=dict(urllib.parse.parse_qsl(u.query)); m=re.fullmatch(r'/([0-9]+)/api',u.path)
+  if len(self.path)>8192:return self.reply(414,b'URI too long')
+  q=dict(urllib.parse.parse_qsl(u.query,max_num_fields=64)); m=re.fullmatch(r'/([0-9]+)/api',u.path)
   if not KEY or not hmac.compare_digest(q.pop('apikey',''),KEY): return self.reply(403,b'Forbidden')
   if u.path=='/stats': return self.reply(200,json.dumps(status()).encode(),'application/json')
   if u.path=='/analytics.csv':
@@ -319,13 +335,13 @@ class Handler(BaseHTTPRequestHandler):
    return self.reply(200,out.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8')
   caps=re.fullmatch(r'/([0-9]+)/caps',u.path)
   if caps:
-   try:return self.reply(200,fetch(P+'/api/v1/indexer/'+caps[1]+'/caps',{'X-Api-Key':PK}),'application/xml')
+   try:return self.reply(200,upstream(caps[1],{'t':'caps'}),'application/xml')
    except Exception:return self.reply(502,b'Capabilities unavailable')
   if not m: return self.reply(404,b'Not found')
   if not slots.acquire(False): return self.reply(503,b'Busy')
   try:
    idx=m[1]; start=time.monotonic(); original=None
-   if q.get('t') in ('tvsearch','search','movie') and (q.get('q') or q.get('tvdbid') or q.get('imdbid') or q.get('tmdbid')) and q.get('offset','0').isdigit():
+   if q.get('t') in ('tvsearch','search','movie') and (q.get('q') or q.get('tvdbid') or q.get('imdbid') or q.get('tmdbid')) and q.get('offset','0')=='0':
     n=rn=0;title=None;error=''
     bump(searches=1)
     log.info('Search indexer=%s',idx)
@@ -334,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
      budget.end=start+cfg['budget_seconds']
      if cfg['strategy']=='original':cfg['translation']=False
      with ThreadPoolExecutor(max_workers=1) as pool:
-      pending=pool.submit(upstream,idx,dict(q))
+      pending=pool.submit(upstream_budget,idx,dict(q),budget.end)
       try:
        lookup=dict(q)
        try:title=resolve(lookup,cfg) if cfg['translation'] else None
