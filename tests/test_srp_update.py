@@ -24,3 +24,10 @@ class ProxyUpdateTests(unittest.TestCase):
     updater.srp_update64('install')
    self.assertEqual(updater.srp_version((app/'proxy.py').read_bytes()),'1.2')
    self.assertIn('restored',json.loads((root/'srp64.status').read_text())['message'])
+ def test_code_mode_and_private_backup(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp); code=root/'proxy.py'; secret=root/'.env'
+   updater.atomic(code,b"VERSION='1.2'",mode=0o644)
+   updater.atomic(secret,b'fixture')
+   self.assertEqual(code.stat().st_mode & 0o777,0o644)
+   self.assertEqual(secret.stat().st_mode & 0o777,0o600)
