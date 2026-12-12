@@ -9,7 +9,7 @@ S=os.environ.get('SONARR_URL','http://192.168.1.94:8989').rstrip('/')
 PK=os.environ.get('PROWLARR_KEY',''); SK=os.environ.get('SONARR_KEY',''); TK=os.environ.get('TMDB_TOKEN',''); KEY=os.environ.get('PROXY_KEY','')
 DB=os.environ.get('CACHE_DB','/data/cache.db'); NS='http://torznab.com/schemas/2015/feed'; ET.register_namespace('torznab',NS)
 slots=BoundedSemaphore(4)
-VERSION='1.3.1'
+VERSION='1.3.2'
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
 log=logging.getLogger('russian-search')
 lock=threading.Lock()
@@ -48,13 +48,25 @@ def save_settings(d):
   c.execute('CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)')
   c.execute('INSERT OR REPLACE INTO settings VALUES(1,?)',(json.dumps(v),))
  return v
-def resolve(q):
+library_lock=threading.Lock()
+library_cache=(0,[])
+def series_rows():
+ global library_cache
+ with library_lock:
+  now=time.monotonic()
+  if now<library_cache[0]:return library_cache[1]
+  rows=json.loads(fetch(S+'/api/v3/series',{'X-Api-Key':SK}))
+  if not isinstance(rows,list):raise ValueError('Invalid series list')
+  library_cache=(time.monotonic()+60,rows)
+  return rows
+
+def resolve(q,cfg=None):
  if not TK: return None
  with closing(sqlite3.connect(DB)) as c, c:
   c.execute('CREATE TABLE IF NOT EXISTS titles (id TEXT PRIMARY KEY, title TEXT, ts REAL)')
   vid=q.get('tvdbid',''); term=q.get('q','')
   if not vid:
-   rows=json.loads(fetch(S+'/api/v3/series',{'X-Api-Key':SK}))
+   rows=series_rows()
    matches=[r for r in rows if norm(r.get('title',''))==norm(term) or (q.get('imdbid') and str(r.get('imdbId','')).removeprefix('tt').lstrip('0')==q['imdbid'].removeprefix('tt').lstrip('0'))]
    if len(matches)!=1: return None
    vid=str(matches[0].get('tvdbId',''))
@@ -63,7 +75,7 @@ def resolve(q):
   manual=c.execute('SELECT title FROM overrides WHERE id=?',(vid,)).fetchone()
   if manual:return manual[0]
   row=c.execute('SELECT title,ts FROM titles WHERE id=?',(vid,)).fetchone()
-  if row and time.time()-row[1]<settings()['cache_hours']*3600:
+  if row and time.time()-row[1]<(cfg or settings())['cache_hours']*3600:
    bump(cache_hits=1); log.info('Title cache hit'); return row[0] or None
   bump(cache_misses=1); log.info('Title cache miss')
   headers={'Authorization':'Bearer '+TK}
@@ -162,14 +174,18 @@ class Handler(BaseHTTPRequestHandler):
   if not m: return self.reply(404,b'Not found')
   if not slots.acquire(False): return self.reply(503,b'Busy')
   try:
-   idx=m[1]; start=time.monotonic(); original=upstream(idx,q)
+   idx=m[1]; start=time.monotonic(); original=None
    if q.get('t') in ('tvsearch','search') and (q.get('q') or q.get('tvdbid') or q.get('imdbid')) and q.get('offset','0')=='0':
     n=rn=0;title=None;error=''
     bump(searches=1)
     log.info('Search indexer=%s',idx)
     try:
+     cfg=settings()
+     with ThreadPoolExecutor(max_workers=1) as pool:
+      pending=pool.submit(upstream,idx,q)
+      try:title=resolve(q,cfg) if cfg['translation'] else None
+      finally:original=pending.result()
      n=count(original); bump(original_results=n)
-     cfg=settings(); title=resolve(q) if cfg['translation'] else None
      if title and norm(title)!=norm(q.get('q','')):
       translated={k:v for k,v in q.items() if k not in ('tvdbid','imdbid','rid','tvmazeid','tmdbid')}; translated['q']=title
       log.info('Russian query indexer=%s',idx)
@@ -179,10 +195,12 @@ class Handler(BaseHTTPRequestHandler):
       log.info('Results original=%s russian=%s merged=%s',n,rn,count(original))
      else: log.info('Results original=%s; no distinct translation',n)
     except Exception as e:
+     if original is None:raise
      error=type(e).__name__; bump(errors=1); log.warning('Translation fallback: %s',type(e).__name__)
     record(idx,q.get('q',''),title or '',n,rn,start,error)
     try: bump(returned_results=count(original))
     except ET.ParseError: pass
+   if original is None:original=upstream(idx,q)
    self.reply(200,original,'application/xml')
   except urllib.error.HTTPError as e:
    bump(errors=1); log.warning('Upstream HTTP %s',e.code); self.reply(e.code,b'Upstream HTTP error')
