@@ -16,5 +16,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Proxy unit tests
+        working-directory: russian-search
+        run: python3 -m unittest -v test_proxy
       - name: Real Docker installation, update and rollback
         run: sudo python3 -u tests/srp_lifecycle.py
