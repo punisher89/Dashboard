@@ -40,13 +40,19 @@ try:
      if r.request.method=='POST':
       d=r.request.post_data_json;requests.append(d)
       if d.get('operation') in ('settings','save_settings'):
-       state['admin']={'t':time.time()+1,'operation':d['operation'],'data':{'settings':{'translation':d.get('translation',True),'cache_hours':d.get('cache_hours',168),'result_limit':d.get('result_limit',500),'strategy':d.get('strategy','fallback'),'max_variants':d.get('max_variants',2),'budget_seconds':d.get('budget_seconds',30)}}}
+       state['admin']={'t':time.time()+1,'operation':d['operation'],'data':{'settings':{'translation':d.get('translation',True),'cache_hours':d.get('cache_hours',168),'result_limit':d.get('result_limit',500),'strategy':d.get('strategy','fallback'),'max_variants':d.get('max_variants',2),'budget_seconds':d.get('budget_seconds',30),'lookup_seconds':d.get('lookup_seconds',0),'result_cache_seconds':d.get('result_cache_seconds',0),'indexer_parallelism':d.get('indexer_parallelism',4),'movie_strategy':d.get('movie_strategy','inherit'),'tv_strategy':d.get('tv_strategy','inherit')}}}
+      if d.get('operation')=='compare':
+       state['admin']={'t':time.time()+1,'operation':'compare','data':{'original':1,'russian':2,'title':'Шоу','unique':2,'extra':1,'ms':70,'timings':{'original':15,'lookup':10,'russian':45}}}
+     state['stats']={'performance':{'services':{'tmdb':{'samples':10,'p50_ms':15,'p95_ms':50}},'cache_hits':3,'shared_requests':2}}
      r.fulfill(json=state)
     else:r.fulfill(json={})
    page.route('**/api/**',route)
    page.on('dialog',lambda dialog:dialog.accept())
    page.goto(f'http://127.0.0.1:{server.server_port}/index.html')
    expect(page.locator('#nav')).to_be_visible()
+   expect(page.locator('.home-overview section')).to_have_count(4)
+   expect(page.locator('#homeMedia')).to_have_text('1 из 1 доступны')
+   page.screenshot(path=f'/tmp/dashboard-overview-{width}.png', full_page=False)
    assert page.locator('[data-page="GitHub Actions"]').count()==0
    page.locator('#appearance882').click()
    page.locator('#plain882').check()
@@ -81,6 +87,12 @@ try:
    page.locator('#srp80Load').click()
    expect(page.locator('#srp80Save')).to_be_enabled(timeout=10000)
    expect(page.locator('#srp20Fields')).to_be_visible()
+   expect(page.locator('#srpPerformance')).to_contain_text('TMDB')
+   page.locator('#srpProfile').select_option('fast')
+   expect(page.locator('#srp20Budget')).to_have_value('12')
+   page.locator('#srpAdvanced summary').click()
+   expect(page.locator('#srpResultCache')).to_have_value('20')
+   page.locator('#srpMovieStrategy').select_option('original')
    page.locator('#srp20Strategy').select_option('combined')
    page.locator('#srp20Variants').fill('4')
    page.locator('#srp20Budget').fill('45')
@@ -89,6 +101,14 @@ try:
    expect(page.locator('#srp80State')).to_have_text('Сохранено',timeout=10000)
    assert requests[-1]['cache_hours']==24
    assert requests[-1]['strategy']=='combined' and requests[-1]['max_variants']==4 and requests[-1]['budget_seconds']==45
+   assert requests[-1]['lookup_seconds']==3 and requests[-1]['result_cache_seconds']==20
+   assert requests[-1]['movie_strategy']=='original'
+   page.locator('#srp63Id').fill('12')
+   page.locator('#srp63Title').fill('Show')
+   page.locator('#srpCompareEpisode').fill('3')
+   page.locator('[data-srp63="compare"]').click()
+   expect(page.locator('#srp63Tables')).to_contain_text('Добавил перевод',timeout=12000)
+   assert requests[-1]['episode']=='3'
    page.locator('#nav').get_by_text('Индексаторы Sonarr',exact=True).click()
    expect(page.locator('#history86Events')).to_contain_text('восстановлено 1 · сбой 1')
    expect(page.locator('#history86Events')).to_contain_text('Работа подтверждена')
