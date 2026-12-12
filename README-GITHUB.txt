@@ -1,4 +1,4 @@
-Dashboard 7.0 — обновления существующей установки
+Dashboard 9.0 — обновления существующей установки
 Полная инструкция: https://github.com/punisher89/Dashboard#readme
 Релизы: https://github.com/punisher89/Dashboard/releases
 Настройки root-only /etc/vless-dashboard/releases/github.json (600):

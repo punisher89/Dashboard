@@ -1,4 +1,4 @@
-# VLESS Dashboard 8.8.1
+# VLESS Dashboard 9.0
 
 Локальная панель управления VLESS-to-HTTP, ZimaOS и Sonarr Russian Search Proxy. Интерфейс в стиле iOS, светлая, тёмная и AMOLED темы. Python и обычный HTML/JS без внешних UI-библиотек.
 
