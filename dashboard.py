@@ -653,6 +653,8 @@ class Handler60(Handler51):
      if not isinstance(values,dict) or not set(values)<=set(('PROWLARR_URL','SONARR_URL','TMDB_PROXY','PROWLARR_KEY','SONARR_KEY','TMDB_TOKEN','PROXY_KEY')) or any(not isinstance(v,str) or len(v)>2048 for v in values.values()):raise ValueError()
      req['values']=values
    if d['action']=='srp_sync_auto':
+    if d.get('target','sonarr') not in ('sonarr','radarr'):raise ValueError()
+    if d.get('target')=='radarr':req['target']='radarr'
     if d.get('operation') not in ('on','off','now'):raise ValueError()
     req['operation']=d['operation']
     if req['operation']=='on':
