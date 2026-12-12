@@ -3,10 +3,10 @@
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
-def status(msg):atomic(R/'update51.status',json.dumps({'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
+def status(msg):atomic(R/'update51.status',json.dumps({'current':(S/'version').read_text().strip() if (S/'version').exists() else '5.2','auto':(S/'auto-install').exists(),'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
 def contents(p):
  with zipfile.ZipFile(p) as z:
   result={}
@@ -63,19 +63,34 @@ def main():
    if len(data)>20_000_000 or hashlib.sha256(data).hexdigest()!=sys.argv[3].lower():raise ValueError('SHA256 mismatch or size limit')
    atomic(S/'candidate.zip',data);contents(S/'candidate.zip');os.replace(S/'candidate.zip',S/'stage.zip');(S/'stage-version').unlink(missing_ok=True);status('Release staged by host administrator');return
   q=R/'update51.request'
-  if not q.exists():github();return
-  try:
-   if q.is_symlink() or q.stat().st_size>1024:raise ValueError('Invalid request')
-   d=json.loads(q.read_text())
-  finally:q.unlink()
+  if not q.exists():
+   github()
+   if not (S/'auto-install').exists() or not (S/'stage.zip').exists():return
+   d={'action':'install','t':time.time()}
+  else:
+   try:
+    if q.is_symlink() or q.stat().st_size>1024:raise ValueError('Invalid request')
+    d=json.loads(q.read_text())
+   finally:q.unlink()
   if not 0<=time.time()-d['t']<180:return
   action=d['action']
   if action in ('github_check','github_download'):github(True,action=='github_download');return
+  if action in ('auto_on','auto_off'):
+   if action=='auto_on':atomic(S/'auto-install',b'1')
+   else:(S/'auto-install').unlink(missing_ok=True)
+   status('Automatic installation enabled' if action=='auto_on' else 'Automatic installation disabled');return
+  if action=='update_now':
+   github(True,True)
+   if not (S/'stage.zip').exists():return
+   action='install'
+  if action=='rollback':(S/'auto-install').unlink(missing_ok=True)
   source=S/('stage.zip' if action=='install' else 'previous.zip')
   if action not in ('install','rollback'):return
+  if not source.exists():status('No prepared release');return
   files=contents(source); snapshot(S/'transaction.zip');status('Installing; dashboard will restart')
   try:deploy(files)
   except Exception:
+   (S/'auto-install').unlink(missing_ok=True)
    try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored')
    except Exception:status('Rollback health check failed; manual recovery required')
    return
