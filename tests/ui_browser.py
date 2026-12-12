@@ -36,6 +36,25 @@ try:
    page.goto(f'http://127.0.0.1:{server.server_port}/index.html')
    expect(page.locator('#nav')).to_be_visible()
    assert page.locator('[data-page="GitHub Actions"]').count()==0
+   page.locator('#appearance882').click()
+   page.locator('#plain882').check()
+   page.locator('#motion882').check()
+   assert page.locator('body').evaluate("e=>e.classList.contains('plain882')&&e.classList.contains('motion882')")
+   page.locator('#appearance882').click()
+   page.locator('#editWidgets').click()
+   page.get_by_role('button',name='Размер: SOCKS5',exact=True).click()
+   expect(page.locator('[data-widget="1"]')).to_have_attribute('data-wide','true')
+   page.get_by_role('button',name='Выше: SOCKS5',exact=True).click()
+   assert page.locator('#widgetGrid > section').first.get_attribute('data-widget')=='1'
+   if width==1280:
+    page.locator('[data-widget="1"] .drag882').drag_to(page.locator('[data-widget="2"]'))
+    assert page.locator('#widgetGrid > section').first.get_attribute('data-widget')=='0'
+   page.reload()
+   expect(page.locator('[data-widget="1"]')).to_have_attribute('data-wide','true')
+   assert page.locator('body').evaluate("e=>e.classList.contains('plain882')")
+   page.locator('#bell882').click()
+   expect(page.locator('#notificationRows882')).to_contain_text('Работа подтверждена')
+   page.locator('#bell882').click()
    page.locator('#nav').get_by_text('Russian Search',exact=True).click()
    expect(page.locator('#srp80Load')).to_be_visible()
    page.locator('#srp80Load').click()
