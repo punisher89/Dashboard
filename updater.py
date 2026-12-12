@@ -1074,6 +1074,42 @@ def recover87(failed=False):
  history(d.get('action','recovery') if failed else 'recovery',d['before'],d['target'],'restored')
  return True
 
+
+# Media Center registry: host-admin configuration, read-only public projection.
+MEDIA90_TYPES=('sonarr','radarr','prowlarr','qbittorrent','jellyfin','plex')
+def media90_validate(raw):
+ import re,ipaddress
+ from urllib.parse import urlsplit
+ if not isinstance(raw,list) or len(raw)>24:raise ValueError('Invalid registry')
+ result=[];seen=set()
+ for row in raw:
+  if not isinstance(row,dict) or not set(row)<= {'id','type','name','url','token','enabled'}:raise ValueError('Invalid instance')
+  ident=row.get('id','');kind=row.get('type');name=row.get('name','');url=row.get('url','');token=row.get('token','')
+  if not isinstance(ident,str) or not re.fullmatch(r'[a-z0-9_-]{1,40}',ident) or ident in seen or kind not in MEDIA90_TYPES:raise ValueError('Invalid identity')
+  if not isinstance(name,str) or not 1<=len(name)<=80 or any(ord(c)<32 for c in name):raise ValueError('Invalid name')
+  if not isinstance(url,str) or len(url)>256:raise ValueError('Invalid URL')
+  p=urlsplit(url)
+  if p.scheme not in ('http','https') or p.username or p.password or p.query or p.fragment or p.path not in ('','/') or not p.port:raise ValueError('Invalid endpoint')
+  ip=ipaddress.ip_address(p.hostname)
+  if ip.version!=4 or not any(ip in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):raise ValueError('Endpoint must be private IPv4')
+  if not isinstance(token,str) or len(token)>2048 or any(ord(c)<33 or ord(c)>126 for c in token):raise ValueError('Invalid token')
+  enabled=row.get('enabled',False)
+  if type(enabled) is not bool:raise ValueError('Invalid enabled flag')
+  seen.add(ident);result.append(dict(id=ident,type=kind,name=name,url=p.scheme+'://'+str(ip)+':'+str(p.port),token=token,enabled=enabled))
+ return result
+def media90_registry():
+ p=S/'media90.json'
+ if not p.exists():return []
+ st=p.lstat()
+ if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077 or st.st_size>65536:raise ValueError('Unsafe registry')
+ return media90_validate(json.loads(p.read_text()))
+def media90_public(rows):
+ return [{k:r[k] for k in ('id','type','name','url','enabled')}|{'configured':bool(r['token'])} for r in rows]
+def media90_tick():
+ try:state={'instances':media90_public(media90_registry()),'error':None}
+ except Exception as ex:state={'instances':[],'error':type(ex).__name__}
+ atomic(R/'media90.status',json.dumps(state).encode(),0o644)
+
 def main():
  S.mkdir(mode=0o700,parents=True,exist_ok=True)
  with (S/'lock').open('a') as lock:
@@ -1091,6 +1127,8 @@ def main():
    sig=p.with_name(p.name+'.sig')
    signature=sig.read_bytes() if verify_signature(data,sig.read_bytes) else None
    stage87(data,None,signature);status('Release staged by host administrator');return
+  try:media90_tick()
+  except Exception as ex:print('Media registry: '+type(ex).__name__,file=sys.stderr)
   try:srp60();srp_auto64();sync72_tick();diag83_tick();recovery85_tick();history86_tick()
   except Exception as ex:print('SRP bridge: '+type(ex).__name__,file=sys.stderr)
   q=R/'update51.request'
