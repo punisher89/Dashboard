@@ -35,3 +35,13 @@ class MediaRegistryTests(unittest.TestCase):
  def test_indexers(self):
   with patch.object(updater,'media90_get',return_value=[{'enable':True},{'enable':False}]):
    self.assertEqual(updater.media90_indexers(self.row(type='prowlarr')),{'total':2,'enabled':1})
+
+ def test_events_deduplicate_and_recover(self):
+  first={'t':100,'services':[{'id':'a','state':'error'}]}
+  first['events']=updater.media90_events({},first)
+  self.assertEqual(len(first['events']),1)
+  second={'t':160,'services':first['services']}
+  second['events']=updater.media90_events(first,second)
+  self.assertEqual(second['events'],first['events'])
+  third={'t':220,'services':[{'id':'a','state':'ok'}]}
+  self.assertEqual([x['state'] for x in updater.media90_events(second,third)],['error','ok'])
