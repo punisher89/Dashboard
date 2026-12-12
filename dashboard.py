@@ -428,11 +428,16 @@ class HandlerPlus(Handler50):
   except urllib.error.HTTPError as ex:return self.reply({'error':'Remote HTTP '+str(ex.code)},400)
   except Exception as ex:return self.reply({'error':type(ex).__name__+'; check configuration and API compatibility'},400)
 
+def update_status54(name):
+ try:
+  d=json.loads((ROOT/name).read_text()); return d if isinstance(d,dict) else {}
+ except Exception:return {}
+
 class Handler51(HandlerPlus):
  def do_GET(self):
   if urlsplit(self.path).path!='/api/update51':return super().do_GET()
   if not self.gate():return
-  return self.reply(dict(read_agent('update51.status'),github=read_agent('github52.status')))
+  return self.reply(dict(update_status54('update51.status'),github=update_status54('github52.status')))
  def do_POST(self):
   if urlsplit(self.path).path!='/api/update51':return super().do_POST()
   if not self.gate():return
