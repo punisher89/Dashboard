@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='8.0'
+UPDATER_VERSION='8.1'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b,mode=None):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,mode if mode is not None else 0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status','srp63.status','srp64.status','sync71.status','sync72.status','config81.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -383,6 +383,96 @@ def sync72_tick(now=None):
  summary={'t':result['t'],'found':len(rows),'created':sum(r['state']=='created' for r in rows),'connected':sum(r['state']=='connected' for r in rows),'conflicts':sum(r['state']=='conflict' for r in rows),'pending':sum(r['state']=='ready' for r in rows),'failed':sum(r['state'] not in ('created','connected','conflict','ready') for r in rows),'error':result.get('error'),'rows':rows}
  sync72_status(d,summary)
 
+
+CONFIG81_URLS=('PROWLARR_URL','SONARR_URL','TMDB_PROXY')
+CONFIG81_KEYS=('PROWLARR_KEY','SONARR_KEY','TMDB_TOKEN','PROXY_KEY')
+def config81_validate(values):
+ import ipaddress,re
+ from urllib.parse import urlsplit
+ if not isinstance(values,dict) or not set(values)<=set(CONFIG81_URLS+CONFIG81_KEYS):raise ValueError()
+ clean={}
+ for k,v in values.items():
+  if not isinstance(v,str) or len(v)>2048:raise ValueError()
+  if not v:continue
+  if k in CONFIG81_KEYS:
+   if not re.fullmatch(r'[A-Za-z0-9._~+/=-]{1,2048}',v):raise ValueError()
+  else:
+   p=urlsplit(v)
+   if p.scheme not in ('http','https') or p.username or p.password or p.query or p.fragment or not p.hostname or not p.port:raise ValueError()
+   ip=ipaddress.ip_address(p.hostname)
+   if ip.version!=4 or not any(ip in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):raise ValueError()
+   if p.path not in ('','/'):raise ValueError()
+   v=p.scheme+'://'+str(ip)+':'+str(p.port)
+  clean[k]=v
+ return clean
+def config81_merge(raw,changes):
+ import re
+ lines=raw.decode('utf-8').splitlines()
+ seen=set();out=[]
+ for line in lines:
+  m=re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=',line)
+  if m and m[1] in changes:
+   if m[1] in seen:continue
+   seen.add(m[1]);out.append(m[1]+'='+changes[m[1]])
+  else:out.append(line)
+ out.extend(k+'='+v for k,v in changes.items() if k not in seen)
+ return ('\n'.join(out)+'\n').encode()
+CONFIG81_CHECK=r"""
+import os,json,urllib.request,urllib.parse
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*a,**k):return None
+def check(url,headers,proxy=None):
+ try:
+  op=urllib.request.build_opener(urllib.request.ProxyHandler(proxy or {}),NoRedirect())
+  with op.open(urllib.request.Request(url,headers=headers),timeout=10) as r:
+   return r.status==200
+ except Exception:return False
+print(json.dumps({'prowlarr':check(os.environ['PROWLARR_URL'].rstrip('/')+'/api/v1/system/status',{'X-Api-Key':os.environ['PROWLARR_KEY']}),'sonarr':check(os.environ['SONARR_URL'].rstrip('/')+'/api/v3/system/status',{'X-Api-Key':os.environ['SONARR_KEY']}),'tmdb':check('https://api.themoviedb.org/3/configuration',{'Authorization':'Bearer '+os.environ['TMDB_TOKEN']},{'https':os.environ.get('TMDB_PROXY','http://192.168.1.94:9000')})}))
+"""
+def config81_read():
+ code="import os,json; print(json.dumps({k:os.environ.get(k,'') for k in ('PROWLARR_URL','SONARR_URL','TMDB_PROXY','PROWLARR_KEY','SONARR_KEY','TMDB_TOKEN','PROXY_KEY')}))"
+ return json.loads(subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',code],timeout=10,stderr=subprocess.DEVNULL,text=True))
+def config81_public(values):
+ urls={}
+ for k in CONFIG81_URLS:
+  try:urls.update(config81_validate({k:values.get(k,'')}))
+  except ValueError:pass
+ return {'urls':urls,'keys':{k:bool(values.get(k)) for k in CONFIG81_KEYS}}
+def config81(d):
+ result={'operation':d.get('operation')}
+ try:
+  current=config81_read()
+  if d.get('operation')=='save':
+   changes=config81_validate(d.get('values'))
+   if not changes:raise ValueError()
+   path=SRP_DIR/'.env'
+   if path.is_symlink() or not path.is_file() or path.stat().st_size>65536:raise ValueError()
+   old=path.read_bytes()
+   expected=srp_version((SRP_DIR/'proxy.py').read_bytes())
+   atomic(S/'srp-env.previous',old)
+   atomic(path,config81_merge(old,changes))
+   try:
+    srp_compose('up','-d','--no-build','--force-recreate')
+    srp_health(expected)
+    actual=config81_read()
+    if any(actual.get(k)!=v for k,v in changes.items()):raise RuntimeError()
+    checks=json.loads(subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',CONFIG81_CHECK],timeout=40,stderr=subprocess.DEVNULL,text=True))
+    if not all(checks.get(k) is True for k in ('prowlarr','sonarr','tmdb')):raise RuntimeError()
+    current=actual;result['checks']=checks;result['message']='saved'
+   except Exception:
+    atomic(path,old)
+    try:
+     srp_compose('up','-d','--no-build','--force-recreate');srp_health(expected)
+     result['message']='restored'
+    except Exception:result['message']='recovery_failed'
+  elif d.get('operation')=='test':
+   result['checks']=json.loads(subprocess.check_output(['docker','exec',SRP_CONTAINER,'python','-c',CONFIG81_CHECK],timeout=40,stderr=subprocess.DEVNULL,text=True))
+  elif d.get('operation')!='read':raise ValueError()
+  result.update(config81_public(current))
+ except Exception as ex:result['error']=type(ex).__name__
+ result['t']=time.time()
+ atomic(R/'config81.status',json.dumps(result).encode())
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
@@ -392,12 +482,13 @@ def srp60():
     if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check','srp_admin','srp_update','srp_sync','srp_sync_auto','srp_config') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
    elif d['action']=='title_check':title62(d.get('title'))
    elif d['action']=='srp_admin':srp63(d)
    elif d['action']=='srp_sync':sync71(d)
    elif d['action']=='srp_sync_auto':sync72_control(d)
+   elif d['action']=='srp_config':config81(d)
    elif d['action']=='srp_update':
     if d.get('operation') not in ('check','install','rollback','auto_on','auto_off'):raise ValueError()
     srp_update64(d['operation'])
