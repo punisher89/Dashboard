@@ -2,7 +2,7 @@ name: Dashboard release
 on:
   push:
     branches: [main]
-    paths: [VERSION, .github/workflows/release.yml]
+    paths: [VERSION, .github/workflows/release.yml, tests/test_updater.py]
     tags: ['v*']
   workflow_dispatch:
     inputs:
