@@ -1,0 +1,12 @@
+*
+!/.gitignore
+!/README.md
+!/README-GITHUB.txt
+!/dashboard.py
+!/index.html
+!/updater.py
+!/github_updates.py
+!/install-updater.sh
+!/.github/
+!/.github/workflows/
+!/.github/workflows/release.yml
