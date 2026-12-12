@@ -89,8 +89,8 @@ def main():
             with release_fixture(candidate,target):updater.srp_update64('install')
             assert status()['message']=='Update successful',status()
             verify(target);check_data()
-            state,instance=updater.checked88()
-            assert state=='ok' and instance
+            health_state,instance=updater.checked88()
+            assert health_state=='ok' and instance
             print('HEALTH AFTER RESTART',flush=True)
             updater.recovery85_control({'operation':'on'})
             with patch.object(updater,'recovery85_probe',return_value='failed'):
