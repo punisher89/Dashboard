@@ -1209,6 +1209,8 @@ def media90_poll(rows,now):
  if 0<=now-old.get('t',0)<60:return old
  with ThreadPoolExecutor(max_workers=4) as pool:
   result={'t':now,'services':list(pool.map(media90_probe,rows))}
+ result['host']=media90_host()
+ result['dependencies']=media90_dependencies(rows,result['services'])
  atomic(p,json.dumps(result).encode())
  return result
 
@@ -1222,11 +1224,37 @@ def media90_command(args):
  (S/'media90.poll').unlink(missing_ok=True)
  print('Media registry saved: '+str(len(rows)))
 
+
+def media90_host():
+ import shutil
+ result={}
+ try:
+  fields={}
+  for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+   k,v=line.split(':',1)
+   if k in ('MemTotal','MemAvailable','SwapTotal','SwapFree'):fields[k]=int(v.split()[0])*1024
+  result['memory']=fields
+  result['load']=list(os.getloadavg())
+  disk=shutil.disk_usage('/DATA')
+  result['disk']={'total':disk.total,'used':disk.used,'free':disk.free}
+ except (OSError,ValueError):result['error']='Host metrics unavailable'
+ try:
+  raw=subprocess.check_output(['docker','ps','-a','--format','{{json .}}'],timeout=5,text=True,stderr=subprocess.DEVNULL)
+  result['containers']=[{k:str(x.get(k,''))[:160] for k in ('Names','State','Status')} for x in (json.loads(line) for line in raw.splitlines()[:100])]
+ except Exception:result['docker_error']='Docker unavailable'
+ return result
+def media90_dependencies(rows,services):
+ states={x['id']:x.get('state','unknown') for x in services}
+ kinds={}
+ for row in rows:
+  if row['enabled']:kinds.setdefault(row['type'],[]).append(states.get(row['id'],'unknown'))
+ return [{'type':kind,'state':'ok' if all(x=='ok' for x in values) else 'degraded' if any(x=='error' for x in values) else 'unknown'} for kind,values in sorted(kinds.items())]
+
 def media90_tick():
  try:
   rows=media90_registry()
   state={'instances':media90_public(rows),'error':None}
-  if rows:state.update(media90_poll(rows,time.time()))
+  state.update(media90_poll(rows,time.time()))
  except Exception as ex:state={'instances':[],'error':type(ex).__name__}
  atomic(R/'media90.status',json.dumps(state).encode(),0o644)
 
