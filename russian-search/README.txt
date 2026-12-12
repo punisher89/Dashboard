@@ -92,3 +92,5 @@ Dashboard → Russian Search → Обновления → Проверить →
 ## Russian Search Proxy 1.3.1
 
 Объединение выдачи сохраняет порядок оригинального поиска, затем добавляет уникальные результаты русского поиска до лимита. Элементы без GUID, ссылки и названия больше не считаются одним результатом. Метаданные канала сохраняются. Убраны названия поисков и TVDB ID из информационных логов контейнера. Локальная история в SQLite остаётся доступной через авторизованный API. Схема базы, переменные окружения, порты и настройки Docker не меняются.
+
+SRP 2.0: configurable strategies, per-indexer overrides, bounded title cache, CSV analytics, Sonarr/Radarr support. Dashboard source supports opt-in periodic synchronization for one selected target (Sonarr or Radarr); requires a corresponding Dashboard update. Configure RADARR_URL and RADARR_KEY in .env and recreate the proxy before using Radarr. Nonzero offset and incomplete Torznab pages retain upstream pagination rather than merging translated results. Network budgets are best-effort socket timeouts, not hard deadlines. Live installations require local validation.
