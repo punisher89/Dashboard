@@ -19,7 +19,7 @@ class MediaRegistryTests(unittest.TestCase):
    p=Path(d)/'media90.json'
    p.write_text(json.dumps([self.row()]))
    p.chmod(0o600)
-   updater.media90_tick()
+   with patch.object(updater,'media90_poll',return_value={}):updater.media90_tick()
    public=json.loads((Path(d)/'media90.status').read_text())
    self.assertEqual(public['instances'][0]['id'],'sonarr1')
    self.assertNotIn('fixture',json.dumps(public))
