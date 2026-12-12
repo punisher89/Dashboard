@@ -3,10 +3,20 @@
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def status(msg):atomic(R/'update51.status',json.dumps({'current':(S/'version').read_text().strip() if (S/'version').exists() else '5.2','auto':(S/'auto-install').exists(),'message':msg,'staged':(S/'stage.zip').exists(),'rollback':(S/'previous.zip').exists(),'time':time.time()}).encode())
+def history(action, before, target, result):
+ p=R/'update-history.json'
+ try:
+  rows=json.loads(p.read_text()) if p.exists() else []
+  if not isinstance(rows,list): rows=[]
+  rows.append({'time':time.time(),'action':action,'from':before,'to':target,'result':result})
+  atomic(p,json.dumps(rows[-200:]).encode())
+ except (OSError,ValueError,TypeError) as ex:
+  print('Update history write failed: '+type(ex).__name__,file=sys.stderr)
+
 def contents(p):
  with zipfile.ZipFile(p) as z:
   result={}
@@ -88,14 +98,21 @@ def main():
   source=S/('stage.zip' if action=='install' else 'previous.zip')
   if action not in ('install','rollback'):return
   if not source.exists():status('No prepared release');return
-  files=contents(source); snapshot(S/'transaction.zip');status('Installing; dashboard will restart')
+  before=(S/'version').read_text().strip() if (S/'version').exists() else '5.2'
+  target_file=S/('stage-version' if action=='install' else 'previous-version')
+  target=target_file.read_text().strip() if target_file.exists() else 'unknown'
+  try:
+   files=contents(source); snapshot(S/'transaction.zip')
+  except Exception:
+   history(action,before,target,'validation_failed');raise
+  status('Installing; dashboard will restart')
   try:deploy(files)
   except Exception:
    (S/'auto-install').unlink(missing_ok=True)
    if action=='install':
     (S/'stage.zip').unlink(missing_ok=True);(S/'stage-version').unlink(missing_ok=True)
-   try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored')
-   except Exception:status('Rollback health check failed; manual recovery required')
+   try:deploy(contents(S/'transaction.zip'));status('Update failed; previous files restored');history(action,before,target,'restored')
+   except Exception:status('Rollback health check failed; manual recovery required');history(action,before,target,'recovery_failed')
    return
   os.replace(S/'transaction.zip',S/'previous.zip')
   if action=='install':
@@ -104,5 +121,6 @@ def main():
     atomic(S/'previous-version',((S/'version').read_text() if (S/'version').exists() else '5.2').encode());os.replace(S/'stage-version',S/'version')
   elif (S/'previous-version').exists():
    v=(S/'version').read_bytes() if (S/'version').exists() else b'5.2';atomic(S/'version',(S/'previous-version').read_bytes());atomic(S/'previous-version',v)
+  history(action,before,target,'success')
   status('Update successful' if action=='install' else 'Rollback successful')
 if __name__=='__main__':main()
