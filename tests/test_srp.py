@@ -38,3 +38,15 @@ class BridgeTests(unittest.TestCase):
   with patch.object(updater.subprocess,'check_output',side_effect=OSError):
    updater.srp60()
   self.assertEqual(self.status()['error'],'OSError')
+
+ def test_radarr_periodic_target(self):
+  with patch.object(updater,'S',self.root),patch.object(updater,'sync71',return_value={'t':1000,'rows':[]}) as run:
+   updater.sync72_control({'operation':'on','target':'radarr','interval':900,'ids':[12]})
+   self.assertEqual(updater.sync72_config()['target'],'radarr')
+   updater.sync72_tick(1000)
+   run.assert_called_once_with({'operation':'auto','ids':[12],'target':'radarr'})
+   updater.sync72_tick(1001)
+   self.assertEqual(run.call_count,1)
+   updater.sync72_control({'operation':'off'})
+   updater.sync72_tick(3000)
+   self.assertEqual(run.call_count,1)
