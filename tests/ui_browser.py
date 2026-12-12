@@ -49,6 +49,7 @@ try:
    if width==1280:
     source=page.locator('[data-widget="1"] .drag882')
     target=page.locator('[data-widget="2"]')
+    expect(source).to_be_visible()
     target.scroll_into_view_if_needed()
     source.scroll_into_view_if_needed()
     a=source.bounding_box();b=target.bounding_box()
