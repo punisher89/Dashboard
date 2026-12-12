@@ -2,10 +2,10 @@
 # Host-only updater. Never executes scripts from release archives.
 import base64, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.request, zipfile, fcntl
 R=pathlib.Path('/DATA/AppData/vless-to-http'); S=pathlib.Path('/etc/vless-dashboard/releases'); C='custom__xkw5u9rn-dashboard-1'; NAMES=('dashboard.py','index.html')
-UPDATER_VERSION='6.1'
+UPDATER_VERSION='6.2'
 HOST_NAMES=('updater.py','github_updates.py')
 def atomic(p,b):
- fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status') else 0o600)
+ fd,tmp=tempfile.mkstemp(dir=p.parent); os.fchmod(fd,0o644 if p.parent==R and p.name in ('update51.status','github52.status','update-history.json','srp60.status','tmdb61.status','title62.status') else 0o600)
  with os.fdopen(fd,'wb') as f:f.write(b);f.flush();os.fsync(f.fileno())
  os.replace(tmp,p)
 def installed_updater_version():
@@ -107,17 +107,36 @@ def tmdb61():
  result['t']=time.time()
  atomic(R/'tmdb61.status',json.dumps(result).encode())
 
+TITLE62_CODE="import sys,json,time,re,contextlib,urllib.error\nt=time.monotonic()\nout={'state':'error'}\ntry:\n with contextlib.redirect_stdout(sys.stderr):\n  from proxy import resolve\n  title=resolve({'q':sys.argv[1]})\n if isinstance(title,str) and re.search('[А-Яа-яЁё]',title):\n  out={'state':'ok','title':title[:300]}\n else:out={'state':'not_found'}\nexcept urllib.error.HTTPError as e:out={'state':'http_error','http':e.code}\nexcept urllib.error.URLError:out={'state':'network_error'}\nexcept Exception:pass\nout['ms']=round((time.monotonic()-t)*1000)\nprint(json.dumps(out))\n"
+def valid_title62(title):
+ return isinstance(title,str) and 0<len(title.strip())<=200 and not any(ord(c)<32 or ord(c)==127 for c in title)
+def title62(title):
+ if not valid_title62(title):raise ValueError('Invalid title')
+ result={'t':time.time(),'query':title,'state':'agent_error'}
+ try:
+  raw=json.loads(subprocess.check_output(['docker','exec','sonarr-russian-search','python','-c',TITLE62_CODE,title],timeout=55,text=True,stderr=subprocess.DEVNULL))
+  if raw.get('state') in ('ok','not_found','http_error','network_error','error'):result['state']=raw['state']
+  if result['state']=='ok':
+   if isinstance(raw.get('title'),str):result['title']=raw['title'][:300]
+   else:result['state']='error'
+  for k in ('http','ms'):
+   if type(raw.get(k)) is int:result[k]=raw[k]
+ except Exception:pass
+ result['t']=time.time()
+ atomic(R/'title62.status',json.dumps(result).encode())
+
 def srp60():
  # Fixed container and command allowlist; never pass user arguments to a shell.
  c='sonarr-russian-search'; q=R/'srp60.request'; result={'t':time.time()}
  try:
   if q.exists() or q.is_symlink():
    try:
-    if q.is_symlink() or q.stat().st_size>1024:raise ValueError('Invalid request')
+    if q.is_symlink() or q.stat().st_size>4096:raise ValueError('Invalid request')
     d=json.loads(q.read_text())
    finally:q.unlink(missing_ok=True)
-   if d.get('action') not in ('start','stop','restart','tmdb_check') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
+   if d.get('action') not in ('start','stop','restart','tmdb_check','title_check') or not 0<=time.time()-d.get('t',0)<120:raise ValueError('Invalid request')
    if d['action']=='tmdb_check':tmdb61()
+   elif d['action']=='title_check':title62(d.get('title'))
    else:subprocess.check_output(['docker',d['action'],c],timeout=35,stderr=subprocess.DEVNULL)
    result['action']=d['action']
   result['state']=subprocess.check_output(['docker','inspect','--format','{{.State.Status}}',c],timeout=5,text=True,stderr=subprocess.DEVNULL).strip()
