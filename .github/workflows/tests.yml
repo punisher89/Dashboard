@@ -15,3 +15,9 @@ jobs:
           persist-credentials: false
       - run: python3 -m py_compile dashboard.py updater.py github_updates.py
       - run: python3 -m unittest discover -s tests -v
+      - name: Browser UI tests
+        if: ${{ hashFiles('tests/ui_browser.py') != '' }}
+        run: |
+          python3 -m pip install playwright==1.51.0
+          python3 -m playwright install --with-deps chromium
+          python3 tests/ui_browser.py
