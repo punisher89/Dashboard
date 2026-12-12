@@ -6,7 +6,7 @@ class Tests(unittest.TestCase):
   a=b'<rss><channel><item><guid>1</guid></item></channel></rss>';b=b'<rss><channel><item><guid>1</guid></item><item><guid>2</guid></item></channel></rss>'
   self.assertEqual(proxy.count(proxy.merge(a,b,100)),2)
  def test_merge_limits_and_metadata(self):
-  a=b'<rss xmlns:t="http://torznab.com/schemas/2015/feed"><channel><title>Channel</title><t:response total="99" offset="0"/><item><guid>1</guid></item><item><guid>1</guid></item><item><link>2</link></item></channel></rss>'
+  a=b'<rss xmlns:t="http://torznab.com/schemas/2015/feed"><channel><title>Channel</title><t:response total="3" offset="0"/><item><guid>1</guid></item><item><guid>1</guid></item><item><link>2</link></item></channel></rss>'
   b=b'<rss><channel><item><link>2</link></item><item><title>3</title></item><item><guid>4</guid></item></channel></rss>'
   result=proxy.ET.fromstring(proxy.merge(a,b,3)).find('channel')
   self.assertEqual(result.findtext('title'),'Channel')
@@ -14,6 +14,8 @@ class Tests(unittest.TestCase):
   self.assertEqual([item[0].text for item in result.findall('item')],['1','2','3'])
   self.assertEqual(proxy.count(proxy.merge(a,b,1)),1)
   self.assertEqual(proxy.merge(a,b'<rss/>',10),a)
+  partial=a.replace(b'total="3"',b'total="99"')
+  self.assertEqual(proxy.merge(partial,b,3),partial)
  def test_untitled_items_do_not_collapse(self):
   a=b'<rss><channel><item><size>1</size></item></channel></rss>'
   b=b'<rss><channel><item><size>2</size></item></channel></rss>'
